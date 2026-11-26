@@ -480,3 +480,9 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Local agent / cowork tool state
+.next-cowork/
+
+# Newly generated local DataProtection keys (already-tracked files remain tracked)
+OpenClaw/OpenSandbox.OpenClaw/Data/keys/*.xml
