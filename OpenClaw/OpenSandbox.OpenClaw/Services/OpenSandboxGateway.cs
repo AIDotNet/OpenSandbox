@@ -2,7 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
-using OpenSandbox.Server.Contracts;
+using OpenSandbox.Contracts;
 
 namespace OpenSandbox.OpenClaw.Services;
 

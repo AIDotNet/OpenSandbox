@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using OpenSandbox.OpenClaw.Contracts;
 using OpenSandbox.OpenClaw.Data;
 using OpenSandbox.OpenClaw.Domain;
-using OpenSandbox.Server.Contracts;
+using OpenSandbox.Contracts;
 
 namespace OpenSandbox.OpenClaw.Services;
 

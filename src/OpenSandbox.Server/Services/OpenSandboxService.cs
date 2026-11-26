@@ -2,7 +2,7 @@ using Microsoft.Extensions.Options;
 using OpenSandbox.Abstractions;
 using OpenSandbox.Abstractions.Contracts;
 using OpenSandbox.Abstractions.Services;
-using OpenSandbox.Server.Contracts;
+using OpenSandbox.Contracts;
 using OpenSandbox.Server.Options;
 using OpenSandbox.Server.Proxy;
 

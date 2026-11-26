@@ -13,6 +13,7 @@
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/OpenSandbox.Abstractions/OpenSandbox.Abstractions.csproj" />
+    <Project Path="src/OpenSandbox.Contracts/OpenSandbox.Contracts.csproj" />
     <Project Path="src/OpenSandbox.Runtime.Docker/OpenSandbox.Runtime.Docker.csproj" />
     <Project Path="src/OpenSandbox.Server/OpenSandbox.Server.csproj" />
     <Project Path="src/OpenSandbox.Store.FileSystem/OpenSandbox.Store.FileSystem.csproj" />

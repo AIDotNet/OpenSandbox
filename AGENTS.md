@@ -1,28 +1,30 @@
 # AGENTS.md
 
 OpenSandbox is a .NET sandbox-manager service (ASP.NET Core + local Docker CLI) with a .NET SDK,
-a sample app, and `OpenClaw`, a control-plane web app plus React/Vite console.
+sample apps, and `OpenClaw`, a control-plane web app plus React/Vite console.
 
 ## Layout
 
-- `src/OpenSandbox.Abstractions` — contracts and `ISandboxRuntime` / `ISandboxStore`; keep it dependency-free.
+- `src/OpenSandbox.Abstractions` — core models and `ISandboxRuntime` / `ISandboxStore`; keep it dependency-free.
+- `src/OpenSandbox.Contracts` — shared HTTP API DTOs (`OpenSandbox.Contracts` namespace) reused by `OpenSandbox.Server` and `OpenSandbox.OpenClaw`; keep it dependency-free.
 - `src/OpenSandbox.Runtime.Docker` — runtime that shells out to the `docker` CLI (not the Engine API).
 - `src/OpenSandbox.Store.FileSystem` — single-JSON-file sandbox store.
-- `src/OpenSandbox.Server` — minimal-API HTTP/WebSocket server; all endpoints and DI live in `Program.cs`.
+- `src/OpenSandbox.Server` — minimal-API HTTP/WebSocket server; DI lives in `Extensions/`, auth middleware in `Middleware/`, and routes in `Endpoints/`.
 - `sdks/dotnet/OpenSandbox.Sdk` — multi-target SDK (`netstandard2.1;net8.0;net10.0`); keep it netstandard2.1-compatible.
 - `samples/dotnet/*` — runnable SDK samples (require a live server and Docker).
 - `tests/OpenSandbox.Sdk.Tests` — xUnit tests; they stub HTTP with `TestServer` and need no Docker.
-- `OpenClaw/OpenSandbox.OpenClaw` — ASP.NET Core app (SQLite + EF Core `EnsureCreated`, cookie auth, Swagger UI).
+- `OpenClaw/OpenSandbox.OpenClaw` — ASP.NET Core app (SQLite + EF Core `EnsureCreated`, cookie auth, Swagger UI); DI lives in `Extensions/` and routes in `Endpoints/`.
 - `OpenClaw/web` — React 19 + Vite + Tailwind + shadcn/ui console; `npm run build` output is served by the OpenClaw app.
 - `OpenClaw/docker-compose.yml` — container deployment for the OpenClaw app.
+- `docs/ARCHITECTURE.md` — architecture overview, dependency matrix, and runtime/security model.
 
 ## Toolchain
 
-- Use the .NET 10 SDK pinned by `global.json` (`10.0.301`, `latestPatch`). The README still says ".NET 8";
-  the projects actually target `net10.0`. Do not downgrade TFMs.
-- `Directory.Build.props` enables nullable, implicit usings, and latest LangVersion for every project.
+- Use the .NET 10 SDK pinned by `global.json` (`10.0.301`, `rollForward: latestFeature`). Projects target `net10.0`. Do not downgrade TFMs.
+- `Directory.Build.props` enables nullable, implicit usings, latest LangVersion, deterministic builds, .NET analyzers (`latest-recommended`), and NuGet auditing for every project.
+- NuGet package versions are managed centrally in `Directory.Packages.props`; do not specify `Version` on `<PackageReference>` items in `.csproj` files.
+- Coding style and line endings are configured via `.editorconfig` and `.gitattributes`.
 - The Docker CLI and a running Docker daemon are required for sandbox operations, not for building or tests.
-  There is no CI, no `.editorconfig`, and no C# formatter/lint configuration; match the existing style.
 
 ## Commands
 
@@ -33,8 +35,7 @@ dotnet run --project src/OpenSandbox.Server        # http://localhost:5237 (laun
 dotnet run --project OpenClaw/OpenSandbox.OpenClaw # http://localhost:5091, Swagger at /swagger
 ```
 
-- The server's real dev URL is `http://localhost:5237`, not the `5000` shown in the README. Its OpenAPI
-  document is at `/openapi/v1.json`; there is no Swagger UI on the sandbox server.
+- The server's dev URL is `http://localhost:5237`. Its OpenAPI document is at `/openapi/v1.json`; there is no Swagger UI on the sandbox server.
 - Health is `GET /health` (anonymous). Everything under `/v1/*` requires `OPEN-SANDBOX-API-KEY` /
   `OPEN_SANDBOX_API_KEY` or `Authorization: Bearer`, validated against `OpenSandbox:Tokens`.
   If `Tokens` is empty, `/v1/*` authentication is disabled.
@@ -61,13 +62,9 @@ npm run lint
 
 ### Docker
 
-- `dotnet publish OpenClaw/OpenSandbox.OpenClaw` fails with `NETSDK1152` because it references
-  `OpenSandbox.Server`, so both projects publish duplicate `appsettings*.json`. The OpenClaw Dockerfile
-  uses this same publish command. Work around locally with
-  `-p:ErrorOnDuplicatePublishOutputFiles=false`, or set `CopyToPublishDirectory=Never` on the duplicated
-  content. Do not "fix" this by deleting either project's `appsettings.json`.
+- Both `dotnet publish src/OpenSandbox.Server/OpenSandbox.Server.csproj` and
+  `dotnet publish OpenClaw/OpenSandbox.OpenClaw/OpenSandbox.OpenClaw.csproj` publish cleanly with no duplicate `appsettings*.json` conflicts because OpenClaw references `OpenSandbox.Contracts` instead of `OpenSandbox.Server`.
 - Both Dockerfiles use .NET 10 base images and listen on `http://+:8080`. Compose maps `8088:8080`.
-- Docker/Compose builds were not verified in this environment (daemon was unavailable).
 
 ## Behavior and data
 
@@ -89,10 +86,8 @@ npm run lint
 
 ## Conventions
 
-- Add server endpoints and DI registrations directly in `Program.cs` (top-level statements plus local static
-  helpers); there is no controllers folder.
-- Contracts are plain DTOs in `Contracts/`; options classes expose `const string SectionName` and bind from
-  configuration. Serialization uses web defaults (camelCase).
-- Reuse `OpenSandbox.Server.Contracts` in OpenClaw instead of duplicating DTOs.
+- Keep `Program.cs` focused on app wiring; put DI registrations in `Extensions/`, middleware in `Middleware/`, and Minimal API routes in `Endpoints/`.
+- Share HTTP API DTOs via `src/OpenSandbox.Contracts` instead of duplicating DTOs or referencing Web host projects.
+- Options classes expose `const string SectionName` and bind from configuration. Serialization uses web defaults (camelCase).
 - User-facing console copy and several API error messages are Chinese; keep new copy consistent.
 - Don't commit generated state or machine-specific paths; keep new paths relative to the content root.
