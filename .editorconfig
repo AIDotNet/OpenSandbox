@@ -1,0 +1,332 @@
+# Top-most EditorConfig file for OpenSandbox
+root = true
+
+# ============================================================================
+# Global Defaults
+# ============================================================================
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+tab_width = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.{bat,cmd,ps1}]
+end_of_line = crlf
+
+[Makefile]
+indent_style = tab
+indent_size = 4
+tab_width = 4
+
+# ============================================================================
+# XML / MSBuild / Solution Files
+# ============================================================================
+[*.{csproj,props,targets,slnx,xml,config}]
+indent_style = space
+indent_size = 2
+
+# ============================================================================
+# Web / Frontend / Config Files (Aligned with OpenClaw/web/.prettierrc)
+# ============================================================================
+[*.{ts,tsx,js,jsx,mjs,cjs,css,html,json,jsonc,yml,yaml}]
+indent_style = space
+indent_size = 2
+max_line_length = 80
+
+# ============================================================================
+# C# Formatting & Coding Style Rules
+# ============================================================================
+[*.{cs,csx}]
+indent_style = space
+indent_size = 4
+tab_width = 4
+max_line_length = 120
+
+# ----------------------------------------------------------------------------
+# Using Directives & Namespaces
+# ----------------------------------------------------------------------------
+dotnet_sort_system_directives_first = true
+dotnet_separate_import_directive_groups = false
+csharp_using_directive_placement = outside_namespace:warning
+csharp_style_namespace_declarations = file_scoped:warning
+
+# ----------------------------------------------------------------------------
+# C# Formatting: Indentation
+# ----------------------------------------------------------------------------
+csharp_indent_block_contents = true
+csharp_indent_braces = false
+csharp_indent_case_contents = true
+csharp_indent_case_contents_when_block = false
+csharp_indent_labels = one_less_than_current
+csharp_indent_switch_labels = true
+
+# ----------------------------------------------------------------------------
+# C# Formatting: New Lines (Allman Style)
+# ----------------------------------------------------------------------------
+csharp_new_line_before_open_brace = all
+csharp_new_line_before_else = true
+csharp_new_line_before_catch = true
+csharp_new_line_before_finally = true
+csharp_new_line_before_members_in_object_initializers = true
+csharp_new_line_before_members_in_anonymous_types = true
+csharp_new_line_between_query_expression_clauses = true
+
+# ----------------------------------------------------------------------------
+# C# Formatting: Spacing & Wrapping
+# ----------------------------------------------------------------------------
+csharp_space_after_cast = false
+csharp_space_after_colon_in_inheritance_clause = true
+csharp_space_after_comma = true
+csharp_space_after_dot = false
+csharp_space_after_keywords_in_control_flow_statements = true
+csharp_space_after_semicolon_in_for_statement = true
+csharp_space_around_binary_operators = before_and_after
+csharp_space_around_declaration_statements = false
+csharp_space_before_colon_in_inheritance_clause = true
+csharp_space_before_comma = false
+csharp_space_before_dot = false
+csharp_space_before_open_square_brackets = false
+csharp_space_before_semicolon_in_for_statement = false
+csharp_space_between_empty_square_brackets = false
+csharp_space_between_method_call_empty_parameter_list_parentheses = false
+csharp_space_between_method_call_name_and_opening_parenthesis = false
+csharp_space_between_method_call_parameter_list_parentheses = false
+csharp_space_between_method_declaration_empty_parameter_list_parentheses = false
+csharp_space_between_method_declaration_name_and_opening_parenthesis = false
+csharp_space_between_method_declaration_parameter_list_parentheses = false
+csharp_space_between_parentheses = false
+csharp_space_between_square_brackets = false
+csharp_preserve_single_line_blocks = true
+csharp_preserve_single_line_statements = false
+
+# ----------------------------------------------------------------------------
+# C# Language & Style Preferences
+# ----------------------------------------------------------------------------
+# Prefer built-in language keywords (string, int, bool) over BCL names
+dotnet_style_predefined_type_for_locals_parameters_members = true:warning
+dotnet_style_predefined_type_for_member_access = true:warning
+
+# Avoid unnecessary `this.` qualification
+dotnet_style_qualification_for_field = false:warning
+dotnet_style_qualification_for_property = false:warning
+dotnet_style_qualification_for_method = false:warning
+dotnet_style_qualification_for_event = false:warning
+
+# Modifiers & Accessibility
+dotnet_style_require_accessibility_modifiers = for_non_interface_members:warning
+csharp_preferred_modifier_order = public,private,protected,internal,file,static,extern,new,virtual,abstract,sealed,override,readonly,unsafe,required,volatile,async:warning
+dotnet_style_readonly_field = true:warning
+
+# Braces & Control Flow
+csharp_prefer_braces = true:warning
+csharp_prefer_simple_using_statement = true:suggestion
+csharp_prefer_static_local_function = true:warning
+
+# `var` Preferences
+csharp_style_var_for_built_in_types = true:suggestion
+csharp_style_var_when_type_is_apparent = true:suggestion
+csharp_style_var_elsewhere = true:suggestion
+
+# Expression-level Preferences
+dotnet_style_object_initializer = true:suggestion
+dotnet_style_collection_initializer = true:suggestion
+dotnet_style_explicit_tuple_names = true:warning
+dotnet_style_prefer_auto_properties = true:warning
+dotnet_style_prefer_inferred_tuple_names = true:suggestion
+dotnet_style_prefer_inferred_anonymous_type_member_names = true:suggestion
+dotnet_style_prefer_is_null_check_over_reference_equality_method = true:warning
+dotnet_style_prefer_conditional_expression_over_assignment = true:suggestion
+dotnet_style_prefer_conditional_expression_over_return = true:suggestion
+dotnet_style_prefer_compound_assignment = true:warning
+dotnet_style_prefer_simplified_interpolation = true:warning
+dotnet_style_prefer_simplified_boolean_expressions = true:warning
+dotnet_style_coalesce_expression = true:warning
+dotnet_style_null_propagation = true:warning
+dotnet_style_operator_placement_when_wrapping = beginning_of_line
+csharp_style_throw_expression = true:suggestion
+csharp_style_inlined_variable_declaration = true:warning
+csharp_style_deconstructed_variable_declaration = true:suggestion
+csharp_style_unused_value_expression_statement_preference = discard_variable:suggestion
+csharp_style_unused_value_assignment_preference = discard_variable:suggestion
+csharp_style_prefer_index_operator = true:suggestion
+csharp_style_prefer_range_operator = true:suggestion
+csharp_style_pattern_matching_over_is_with_cast_check = true:warning
+csharp_style_pattern_matching_over_as_with_null_check = true:warning
+csharp_style_prefer_switch_expression = true:suggestion
+csharp_style_prefer_pattern_matching = true:suggestion
+csharp_style_prefer_not_pattern = true:suggestion
+csharp_style_prefer_extended_property_pattern = true:suggestion
+csharp_style_prefer_null_check_over_type_check = true:warning
+csharp_style_prefer_utf8_string_literals = true:suggestion
+csharp_style_prefer_primary_constructors = true:suggestion
+csharp_style_expression_bodied_methods = when_on_single_line:silent
+csharp_style_expression_bodied_constructors = false:silent
+csharp_style_expression_bodied_operators = when_on_single_line:silent
+csharp_style_expression_bodied_properties = true:silent
+csharp_style_expression_bodied_indexers = true:silent
+csharp_style_expression_bodied_accessors = true:silent
+csharp_style_expression_bodied_lambdas = true:silent
+csharp_style_expression_bodied_local_functions = false:silent
+csharp_style_implicit_object_creation_when_type_is_apparent = true:suggestion
+dotnet_style_prefer_collection_expression = when_types_loosely_match:suggestion
+
+# ============================================================================
+# C# Naming Conventions (Enforced at Warning Severity)
+# ============================================================================
+# Naming Styles
+dotnet_naming_style.pascal_case_style.capitalization = pascal_case
+
+dotnet_naming_style.camel_case_style.capitalization = camel_case
+
+dotnet_naming_style.interface_style.required_prefix = I
+dotnet_naming_style.interface_style.capitalization = pascal_case
+
+dotnet_naming_style.type_parameter_style.required_prefix = T
+dotnet_naming_style.type_parameter_style.capitalization = pascal_case
+
+dotnet_naming_style.private_field_style.required_prefix = _
+dotnet_naming_style.private_field_style.capitalization = camel_case
+
+# Symbol Specifications
+dotnet_naming_symbols.interfaces.applicable_kinds = interface
+dotnet_naming_symbols.interfaces.applicable_accessibilities = *
+
+dotnet_naming_symbols.type_parameters.applicable_kinds = type_parameter
+dotnet_naming_symbols.type_parameters.applicable_accessibilities = *
+
+dotnet_naming_symbols.types.applicable_kinds = class, struct, enum, delegate
+dotnet_naming_symbols.types.applicable_accessibilities = *
+
+dotnet_naming_symbols.constants.applicable_kinds = field, local
+dotnet_naming_symbols.constants.applicable_accessibilities = *
+dotnet_naming_symbols.constants.required_modifiers = const
+
+dotnet_naming_symbols.static_readonly_fields.applicable_kinds = field
+dotnet_naming_symbols.static_readonly_fields.applicable_accessibilities = private, internal, private_protected
+dotnet_naming_symbols.static_readonly_fields.required_modifiers = static, readonly
+
+dotnet_naming_symbols.private_instance_fields.applicable_kinds = field
+dotnet_naming_symbols.private_instance_fields.applicable_accessibilities = private, private_protected
+
+dotnet_naming_symbols.non_field_members.applicable_kinds = property, event, method
+dotnet_naming_symbols.non_field_members.applicable_accessibilities = *
+
+dotnet_naming_symbols.locals_and_parameters.applicable_kinds = local, parameter
+dotnet_naming_symbols.locals_and_parameters.applicable_accessibilities = *
+
+# Naming Rules (Ordered from most specific to general)
+dotnet_naming_rule.interfaces_must_be_i_pascal_case.severity = warning
+dotnet_naming_rule.interfaces_must_be_i_pascal_case.symbols = interfaces
+dotnet_naming_rule.interfaces_must_be_i_pascal_case.style = interface_style
+
+dotnet_naming_rule.type_parameters_must_be_t_pascal_case.severity = warning
+dotnet_naming_rule.type_parameters_must_be_t_pascal_case.symbols = type_parameters
+dotnet_naming_rule.type_parameters_must_be_t_pascal_case.style = type_parameter_style
+
+dotnet_naming_rule.types_must_be_pascal_case.severity = warning
+dotnet_naming_rule.types_must_be_pascal_case.symbols = types
+dotnet_naming_rule.types_must_be_pascal_case.style = pascal_case_style
+
+dotnet_naming_rule.constants_must_be_pascal_case.severity = warning
+dotnet_naming_rule.constants_must_be_pascal_case.symbols = constants
+dotnet_naming_rule.constants_must_be_pascal_case.style = pascal_case_style
+
+dotnet_naming_rule.static_readonly_fields_must_be_pascal_case.severity = warning
+dotnet_naming_rule.static_readonly_fields_must_be_pascal_case.symbols = static_readonly_fields
+dotnet_naming_rule.static_readonly_fields_must_be_pascal_case.style = pascal_case_style
+
+dotnet_naming_rule.private_instance_fields_must_be_underscore_camel_case.severity = warning
+dotnet_naming_rule.private_instance_fields_must_be_underscore_camel_case.symbols = private_instance_fields
+dotnet_naming_rule.private_instance_fields_must_be_underscore_camel_case.style = private_field_style
+
+dotnet_naming_rule.non_field_members_must_be_pascal_case.severity = warning
+dotnet_naming_rule.non_field_members_must_be_pascal_case.symbols = non_field_members
+dotnet_naming_rule.non_field_members_must_be_pascal_case.style = pascal_case_style
+
+dotnet_naming_rule.locals_and_parameters_must_be_camel_case.severity = warning
+dotnet_naming_rule.locals_and_parameters_must_be_camel_case.symbols = locals_and_parameters
+dotnet_naming_rule.locals_and_parameters_must_be_camel_case.style = camel_case_style
+
+# ============================================================================
+# Roslyn IDE & Code Quality Analyzer Rules
+# ============================================================================
+# Unused code & imports
+dotnet_diagnostic.IDE0005.severity = warning    # Remove unnecessary using directives
+dotnet_diagnostic.IDE0051.severity = warning    # Remove unused private members
+dotnet_diagnostic.IDE0052.severity = warning    # Remove unread private members
+dotnet_diagnostic.IDE0059.severity = warning    # Unnecessary assignment of a value
+dotnet_diagnostic.IDE0060.severity = suggestion # Remove unused parameter (handlers/DI may declare parameters)
+dotnet_diagnostic.IDE0079.severity = suggestion # Remove unnecessary suppression
+dotnet_diagnostic.IDE0004.severity = warning    # Remove unnecessary cast
+dotnet_diagnostic.IDE0044.severity = warning    # Make field readonly
+
+# Correctness, Reliability & Resource Disposal
+dotnet_diagnostic.CA1001.severity = warning     # Types that own disposable fields should be disposable
+dotnet_diagnostic.CA1063.severity = warning     # Implement IDisposable Correctly
+dotnet_diagnostic.CA1816.severity = warning     # Dispose methods should call SuppressFinalize
+dotnet_diagnostic.CA2000.severity = warning     # Dispose objects before losing scope
+dotnet_diagnostic.CA2016.severity = warning     # Forward the CancellationToken parameter to methods
+dotnet_diagnostic.CA2022.severity = warning     # Avoid inexact read with Stream.Read
+dotnet_diagnostic.CA2213.severity = warning     # Disposable fields should be disposed
+dotnet_diagnostic.CA2208.severity = warning     # Instantiate argument exceptions correctly
+dotnet_diagnostic.CA2211.severity = warning     # Non-constant fields should not be visible
+
+# Performance & Maintainability
+dotnet_diagnostic.CA1822.severity = warning     # Mark members as static
+dotnet_diagnostic.CA1825.severity = warning     # Avoid zero-length array allocations
+dotnet_diagnostic.CA1826.severity = warning     # Do not use Enumerable methods on indexable collections
+dotnet_diagnostic.CA1829.severity = warning     # Use Length/Count property instead of Count()
+dotnet_diagnostic.CA1845.severity = warning     # Use span-based string.Concat
+dotnet_diagnostic.CA1848.severity = suggestion  # Use LoggerMessage delegates for high-perf logging
+dotnet_diagnostic.CA1851.severity = warning     # Possible multiple enumerations of IEnumerable
+dotnet_diagnostic.CA1852.severity = warning     # Seal internal types
+dotnet_diagnostic.CA1854.severity = warning     # Prefer TryGetValue over ContainsKey + indexer
+dotnet_diagnostic.CA1860.severity = warning     # Avoid using Enumerable.Any() extension method
+dotnet_diagnostic.CA1861.severity = warning     # Avoid constant arrays as arguments
+dotnet_diagnostic.CA1865.severity = warning     # Use char overload for string.StartsWith/EndsWith
+dotnet_diagnostic.CA1866.severity = warning     # Use char overload
+dotnet_diagnostic.CA1867.severity = warning     # Use char overload
+dotnet_diagnostic.CA1873.severity = warning     # Avoid potentially expensive logging argument evaluation
+
+# String Comparison & Culture Safety
+dotnet_diagnostic.CA1307.severity = suggestion  # Specify StringComparison for clarity
+dotnet_diagnostic.CA1309.severity = warning     # Use ordinal StringComparison
+dotnet_diagnostic.CA1310.severity = warning     # Specify StringComparison for correctness
+
+# Security (strict)
+dotnet_diagnostic.CA2100.severity = error       # Review SQL queries for security vulnerabilities
+dotnet_diagnostic.CA5350.severity = error       # Do not use weak cryptographic algorithms
+dotnet_diagnostic.CA5351.severity = error       # Do not use broken cryptographic algorithms
+
+# Pragmatic adjustments for ASP.NET Core / JSON DTO contracts
+dotnet_diagnostic.CA1031.severity = suggestion  # Catching general Exception may be valid at API/worker boundaries
+dotnet_diagnostic.CA1054.severity = none        # URI-like parameters are often string in HTTP/DTO contracts
+dotnet_diagnostic.CA1055.severity = none        # URI-like return values are often string in HTTP/DTO contracts
+dotnet_diagnostic.CA1056.severity = none        # URI-like properties are string in JSON DTOs
+dotnet_diagnostic.CA2007.severity = none        # ConfigureAwait(false) is unnecessary in ASP.NET Core apps
+dotnet_diagnostic.CA2227.severity = none        # Collection properties are mutable in DTO/Options binding
+
+# ============================================================================
+# Library-specific Overrides: Reusable SDK (netstandard2.1 + net8.0 + net10.0)
+# ============================================================================
+[sdks/dotnet/OpenSandbox.Sdk/**.cs]
+# Libraries should consider ConfigureAwait(false) to avoid caller context deadlocks
+dotnet_diagnostic.CA2007.severity = suggestion
+# Multi-targets netstandard2.1 where ArgumentNullException.ThrowIfNull is unavailable
+dotnet_diagnostic.CA1510.severity = none
+
+# ============================================================================
+# Test-specific Overrides
+# ============================================================================
+[tests/**.cs]
+# Allow xUnit test naming conventions with underscores (e.g. Method_Scenario_Expected)
+dotnet_diagnostic.CA1707.severity = none
+dotnet_diagnostic.CA1812.severity = none
+dotnet_diagnostic.CA1861.severity = none
+dotnet_diagnostic.CA2007.severity = none
