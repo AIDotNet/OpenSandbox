@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "opensandbox-controlplane"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["opensandbox-controlplane:8080"]
+        labels:
+          service: controlplane
+
+  - job_name: "opensandbox-server"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["opensandbox-server:8080"]
+        labels:
+          service: dataplane
+          node: local-docker

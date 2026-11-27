@@ -1,0 +1,129 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: opensandbox-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-opensandbox}
+      POSTGRES_USER: ${POSTGRES_USER:-opensandbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opensandbox_dev_password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - opensandbox-net
+
+  opensandbox-server:
+    build:
+      context: ..
+      dockerfile: src/OpenSandbox.Server/Dockerfile
+      args:
+        DOTNET_VERSION: ${DOTNET_VERSION:-11.0}
+    container_name: opensandbox-server
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      OpenSandbox__Tokens__0: ${SANDBOX_NODE_API_KEY:-dev-sandbox-key}
+      OpenSandbox__Proxy__SignedUrlSecret: ${SANDBOX_PROXY_SIGNING_SECRET:-dev-node-proxy-secret-change-me}
+      DockerRuntime__ProxyResolutionMode: ${DOCKER_PROXY_RESOLUTION_MODE:-ContainerIp}
+      DockerRuntime__Security__DropAllCapabilities: "true"
+      DockerRuntime__Security__NoNewPrivileges: "true"
+      DockerRuntime__Security__PidsLimit: ${DOCKER_SECURITY_PIDS_LIMIT:-256}
+      DockerRuntime__Security__DisableSwap: "true"
+      DockerRuntime__Security__BlockCloudMetadata: "true"
+      FileSystemStore__StorePath: /app/data/sandboxes.json
+    ports:
+      - "${SANDBOX_SERVER_PORT:-5237}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - opensandbox-server-data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \" 200 \"'"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - opensandbox-net
+
+  opensandbox-controlplane:
+    build:
+      context: ..
+      dockerfile: src/OpenSandbox.ControlPlane/Dockerfile
+      args:
+        DOTNET_VERSION: ${DOTNET_VERSION:-11.0}
+    container_name: opensandbox-controlplane
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensandbox-server:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      ControlPlane__DatabaseProvider: PostgreSQL
+      ControlPlane__ConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-opensandbox};Username=${POSTGRES_USER:-opensandbox};Password=${POSTGRES_PASSWORD:-opensandbox_dev_password}
+      ControlPlane__BootstrapAdminApiKey: ${CONTROLPLANE_BOOTSTRAP_ADMIN_KEY:-osp_admin_dev_key}
+      ControlPlane__SchedulingStrategy: ${CONTROLPLANE_SCHEDULING_STRATEGY:-LeastAllocated}
+      ControlPlane__Preview__BaseDomain: ${CONTROLPLANE_PREVIEW_BASE_DOMAIN:-sandbox.local}
+      ControlPlane__Preview__Scheme: ${CONTROLPLANE_PREVIEW_SCHEME:-http}
+      ControlPlane__Preview__SigningSecret: ${CONTROLPLANE_PREVIEW_SIGNING_SECRET:-dev-preview-signing-secret-change-me}
+      ControlPlane__Preview__AutoWakePausedInstances: "true"
+    ports:
+      - "${CONTROLPLANE_PORT:-5290}:8080"
+    volumes:
+      - controlplane-keys:/app/data/keys
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \" 200 \"'"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - opensandbox-net
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: opensandbox-prometheus
+    restart: unless-stopped
+    depends_on:
+      opensandbox-controlplane:
+        condition: service_started
+      opensandbox-server:
+        condition: service_started
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - opensandbox-net
+
+networks:
+  opensandbox-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  opensandbox-server-data:
+  controlplane-keys:
+  prometheus-data:

@@ -1,7 +1,7 @@
 # OpenSandbox
 
 <p align="center">
-  <a href="./README.zh-CN.md">简体中文</a> · <a href="./docs/ARCHITECTURE.md">Architecture</a>
+  <a href="./README.zh-CN.md">简体中文</a> · <a href="./docs/ARCHITECTURE.md">Architecture</a> · <a href="./docs/PLATFORM_DESIGN.md">Platform Design</a>
 </p>
 
 <p align="center">
@@ -11,74 +11,65 @@
   <a href="./LICENSE">
     <img alt="License" src="https://img.shields.io/badge/license-see%20LICENSE-blue">
   </a>
-  <img alt=".NET" src="https://img.shields.io/badge/.NET-10.0-512BD4">
-  <img alt="Docker" src="https://img.shields.io/badge/runtime-Docker-2496ED">
+  <img alt=".NET" src="https://img.shields.io/badge/.NET-10.0%20%7C%2011.0-512BD4">
+  <img alt="Docker" src="https://img.shields.io/badge/runtime-Docker%20Engine%20API-2496ED">
 </p>
 
-OpenSandbox is a lightweight sandbox service built with `.NET 10` and `Docker`. It provides a unified HTTP/WebSocket API, a multi-target .NET SDK, and `OpenClaw`, an optional multi-user control plane with a React web console.
+OpenSandbox is a lightweight sandbox data-plane service built with `.NET 10 / 11` and the native **Docker Engine API**. It provides a unified HTTP/WebSocket API, cross-platform PTY terminals, dynamic port & wildcard subdomain preview routing, container security hardening, and a multi-target .NET SDK.
 
 ## Overview
 
 This repository includes:
-- `src/OpenSandbox.Abstractions`: dependency-free core abstractions (`ISandboxRuntime`, `ISandboxStore`) and domain models
-- `src/OpenSandbox.Contracts`: dependency-free shared HTTP API DTOs used by both the server and OpenClaw
-- `src/OpenSandbox.Runtime.Docker`: Docker CLI-based sandbox runtime (lifecycle, exec, files, logs, WebSocket terminal, network policy)
-- `src/OpenSandbox.Store.FileSystem`: JSON file-based sandbox metadata store
-- `src/OpenSandbox.Server`: ASP.NET Core Minimal API & YARP reverse-proxy server
-- `OpenClaw/OpenSandbox.OpenClaw`: ASP.NET Core control plane (SQLite + EF Core, cookie auth, user/node/template/deployment management)
-- `OpenClaw/web`: React 19 + Vite + Tailwind + shadcn/ui management console
-- `sdks/dotnet/OpenSandbox.Sdk`: multi-target .NET SDK (`netstandard2.1;net8.0;net10.0`)
-- `samples/dotnet/*`: runnable SDK and OpenClaw samples
-- `tests/OpenSandbox.Sdk.Tests`: Docker-free xUnit tests using `TestServer`
+- `src/OpenSandbox.Abstractions`: dependency-free core abstractions (`ISandboxRuntime`, `ISandboxStore`), domain models, and typed exceptions
+- `src/OpenSandbox.Contracts`: dependency-free shared HTTP API DTOs
+- `src/OpenSandbox.Runtime.Docker`: native **Docker Engine REST API** runtime (Unix socket / Named pipe / TCP, auto image pull, container hardening, host volume allowlist, dynamic container-IP port resolution, cross-platform hijacked PTY + resize, in-memory TAR file I/O, multiplexed stdout/stderr logs, and Docker Events streaming)
+- `src/OpenSandbox.Store.FileSystem`: cached, atomic JSON metadata store
+- `src/OpenSandbox.Server`: ASP.NET Core Minimal API & YARP reverse-proxy data-plane server (path-prefix and wildcard subdomain preview, constant-time API key/Bearer auth, global error mapping, event-driven state sync, expiration cleanup)
+- `src/OpenSandbox.ControlPlane`: multi-tenant, multi-node platform control plane (node registry & `Filter -> Score` scheduler, generic parameterized templates with remote file injection, template warm pools, container snapshots, multi-node wildcard subdomain preview gateway with auto-wake, tenant quotas, scoped RBAC API keys + OIDC SSO, audit logging, SQLite/PostgreSQL persistence, Prometheus `/metrics`)
+- `web`: React 19 + TypeScript + Vite + Tailwind CSS v4 management console SPA (hosted automatically by `OpenSandbox.ControlPlane` when built)
+- `deploy`: one-command Docker Compose stack (`ControlPlane` + `Server` + `PostgreSQL 17` + `Prometheus`)
+- `sdks/dotnet/OpenSandbox.Sdk`: multi-target .NET SDK (`netstandard2.1;net8.0;net10.0;net11.0`)
+- `samples/dotnet/OpenSandbox.Sample`: runnable SDK sample
+- `tests/OpenSandbox.Sdk.Tests`, `tests/OpenSandbox.Server.Tests`, `tests/OpenSandbox.ControlPlane.Tests`: Docker-free xUnit test suites
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full layered architecture diagram, project dependency matrix, and security model.
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the layered architecture and [docs/PLATFORM_DESIGN.md](./docs/PLATFORM_DESIGN.md) for the control-plane design (multi-node scheduling, generic templates, subdomain preview, and multi-tenant governance).
 
 ## Features
 
 ### Server API
 
 Core endpoints exposed by `OpenSandbox.Server`:
-- Health & connectivity: `GET /health`, `GET /v1/ping`
+- Health & observability: `GET /health`, `GET /metrics` (Prometheus text format), `GET /v1/ping`
 - Sandbox lifecycle: `GET /v1/sandboxes`, `POST /v1/sandboxes`, `GET /v1/sandboxes/{id}`, `DELETE /v1/sandboxes/{id}`
 - State & expiration: `POST /v1/sandboxes/{id}/pause`, `POST /v1/sandboxes/{id}/resume`, `POST /v1/sandboxes/{id}/restart`, `POST /v1/sandboxes/{id}/renew-expiration`
-- Execution & telemetry: `GET /v1/sandboxes/{id}/stats`, `GET /v1/sandboxes/{id}/logs`, `POST /v1/sandboxes/{id}/exec`
-- File management: `GET/DELETE /v1/sandboxes/{id}/files`, `GET/POST /v1/sandboxes/{id}/files/content`, `POST /v1/sandboxes/{id}/directories`, `POST /v1/sandboxes/{id}/files/move`, `POST /v1/sandboxes/{id}/files/copy`
-- Networking & streams: `GET /v1/sandboxes/{id}/endpoints/{port}`, `/v1/sandboxes/{id}/proxy/{port}/...`, `/v1/sandboxes/{id}/terminal/ws`, `/v1/sandboxes/{id}/logs/ws`
-- Network isolation: `networkPolicy.defaultAction` supports `Allow`, `Deny` (`--network none`), and `Internal` (shared internal bridge without outbound egress)
+- Execution & telemetry: `GET /v1/sandboxes/{id}/stats`, `GET /v1/sandboxes/{id}/logs`, `POST /v1/sandboxes/{id}/exec` (supports `workingDirectory`, `env`, `timeoutSeconds`, `user`), `POST /v1/sandboxes/{id}/exec/stream` (SSE real-time stdout/stderr/exit streaming)
+- File management: `GET/DELETE /v1/sandboxes/{id}/files`, `GET/POST /v1/sandboxes/{id}/files/content`, `GET/PUT /v1/sandboxes/{id}/files/raw` (binary upload/download without Base64 overhead), `POST /v1/sandboxes/{id}/files/search` (`glob` / `grep`), `POST /v1/sandboxes/{id}/directories`, `POST /v1/sandboxes/{id}/files/move`, `POST /v1/sandboxes/{id}/files/copy`
+- Networking & streams: `GET /v1/sandboxes/{id}/endpoints/{port}`, `/v1/sandboxes/{id}/proxy/{port}/...`, wildcard subdomain preview (`{port}-{id}.{SubdomainBaseDomain}`), `/v1/sandboxes/{id}/terminal/ws` (true PTY + resize), `/v1/sandboxes/{id}/logs/ws`
+- Network isolation & egress policy: `networkPolicy.defaultAction` (`Allow` / `Deny` / `Internal` with optional per-sandbox isolated internal networks), `egressRules` (ordered domain/wildcard/CIDR allow/deny rules), and cloud metadata SSRF blocking (`blockCloudMetadata`)
 
-### .NET SDK
+### Control Plane (`src/OpenSandbox.ControlPlane`)
 
-- API key and bearer token authentication
-- Sandbox CRUD, pause/resume/renew, stats, logs, and command execution
-- Terminal and logs WebSocket URI helpers & connections
-- `IServiceCollection` registration extensions
+- Multi-node registry & two-phase scheduler (`LeastAllocated` / `BinPacking` + `NodeSelector` + region affinity)
+- Generic parameterized template registry with remote file injection (zero host filesystem coupling)
+- Multi-node wildcard subdomain preview gateway with automatic idle-instance wake (`AutoWakePausedInstances`)
+- Multi-tenant governance: quotas, idle auto-pause & auto-expiration sweeps, scoped RBAC API keys + optional OIDC/JWT Bearer SSO, audit logs, SQLite or PostgreSQL persistence, and Prometheus `/metrics`
 
 ## Quick Start
 
 ### Requirements
 
-- `.NET SDK 10.0+` (see `global.json`)
-- `Docker` CLI with a running Docker daemon (required for sandbox operations, not for building/testing)
-- `Node.js 20+` (only if building `OpenClaw/web`)
+- `.NET SDK 11.0+` (see `global.json`)
+- A running Docker daemon accessible via Unix socket (`/var/run/docker.sock`), Windows named pipe, or `DOCKER_HOST` (required for sandbox operations, not for building/testing — no `docker` CLI binary required)
 
 ### Run the sandbox server
 
 ```bash
-dotnet run --project src/OpenSandbox.Server
+dotnet run --project src/OpenSandbox.Server -f net11.0
 ```
 
 Default dev URL (`launchSettings.json`): `http://localhost:5237`
 - OpenAPI document: `http://localhost:5237/openapi/v1.json`
 - Health check: `http://localhost:5237/health`
-
-### Run OpenClaw (optional control plane)
-
-```bash
-cd OpenClaw/web && npm ci && npm run build && cd ../..
-dotnet run --project OpenClaw/OpenSandbox.OpenClaw
-```
-
-Default dev URL (`launchSettings.json`): `http://localhost:5091` (Swagger UI at `/swagger`).
 
 ## Configuration
 
@@ -88,19 +79,34 @@ Default dev URL (`launchSettings.json`): `http://localhost:5091` (Swagger UI at 
 | --- | --- | --- |
 | `Tokens` | `['dev-sandbox-key']` | Allowed API keys or bearer tokens (empty disables `/v1/*` auth) |
 | `CleanupIntervalSeconds` | `30` | Interval for cleaning up expired sandboxes |
-| `ProxyUpstreamHost` | `127.0.0.1` | Upstream host used by the server-side proxy |
-| `EndpointHost` | `null` | Optional host override for returned endpoint URLs |
+| `ProxyUpstreamHost` | `127.0.0.1` | Upstream host used when forwarding to host-published ports |
+| `EndpointHost` | `null` | Optional host override for direct endpoint URLs |
+| `EnableEventSync` | `true` | Enables startup container reconciliation and live Docker Events state sync |
 | `Proxy.ActivityTimeoutMinutes` | `10` | Activity timeout for proxied requests |
-| `Proxy.SignedUrlLifetimeMinutes` | `10` | Expiration window for signed proxy URLs |
+| `Proxy.SignedUrlLifetimeMinutes` | `10` | Sliding expiration window for signed proxy URLs and cookies |
 | `Proxy.SignedUrlSecret` | `null` | HMAC signing secret (falls back to the first configured token) |
+| `Proxy.SubdomainBaseDomain` | `null` | Optional wildcard domain for `{port}-{id}.{domain}` subdomain preview routing |
+| `Proxy.SubdomainScheme` | `null` | Optional scheme override (`http` / `https`) for subdomain preview URLs |
 
 ### `DockerRuntime`
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `DockerCommand` | `docker` | Docker CLI command name or absolute path |
-| `PublishedPorts` | `80, 443, 3000, 4173, 5000, 5050, 5173, 8000, 8080, 8081, 8787, 18789` | Ports pre-published to the host when creating containers |
+| `Endpoint` | `null` | Docker Engine URI (`unix://`, `npipe://`, `tcp://`, `http://`). Falls back to `DOCKER_HOST` then platform default |
+| `ApiVersion` | `v1.43` | Docker Engine REST API version prefix |
+| `ProxyResolutionMode` | `Auto` | `Auto` (published port first, then container IP for dynamic ports), `ContainerIp`, or `PublishedPort` |
 | `InternalNetworkName` | `opensandbox-internal` | Shared Docker `--internal` network name for `Internal` network policy |
+| `MaxFileSizeBytes` | `52428800` | Maximum allowed file size (50 MiB) for read/write file APIs |
+| `AllowedHostVolumeRoots` | `[]` | Allowlist of host directories permitted for bind mounts (empty denies host mounts) |
+| `AllowUnrestrictedHostVolumes` | `false` | Explicit opt-in to disable host volume allowlist checks |
+| `PublishedPorts` | `80, 443, 3000, ...` | Ports pre-published to random host ports on container creation |
+| `Security.DropAllCapabilities` | `true` | Drops all Linux capabilities (`CapDrop: ["ALL"]`) |
+| `Security.NoNewPrivileges` | `true` | Adds `no-new-privileges:true` |
+| `Security.PidsLimit` | `256` | Max container PIDs to mitigate fork bombs |
+| `Security.DisableSwap` | `true` | Pins `MemorySwap` equal to `Memory` when a memory limit is set |
+| `Security.ReadonlyRootfs` | `false` | Mounts container rootfs read-only when enabled |
+| `Security.Runtime` | `null` | Optional OCI runtime override (e.g. `runsc`, `kata-runtime`) |
+| `Security.DefaultUser` | `null` | Optional default container user (e.g. `1000:1000`) |
 
 ### `FileSystemStore`
 
@@ -108,102 +114,13 @@ Default dev URL (`launchSettings.json`): `http://localhost:5091` (Swagger UI at 
 | --- | --- | --- |
 | `StorePath` | `data/sandboxes.json` | Path of the sandbox metadata store file |
 
-## Authentication
-
-Requests under `/v1/*` accept:
-- API Key header: `OPEN-SANDBOX-API-KEY` or `OPEN_SANDBOX_API_KEY`
-- Bearer token header: `Authorization: Bearer <token>`
-- HMAC-signed proxy URLs (`ose`/`oss` query parameters) for `/v1/sandboxes/{id}/proxy/{port}`
-
-## API Examples
-
-### Create a sandbox
-
-```bash
-curl -X POST http://localhost:5237/v1/sandboxes \
-  -H "Content-Type: application/json" \
-  -H "OPEN-SANDBOX-API-KEY: dev-sandbox-key" \
-  -d '{
-    "image": { "uri": "nginx:latest" },
-    "timeout": 600,
-    "metadata": { "project": "demo" },
-    "resourceLimits": { "cpu": "500m", "memory": "512Mi" },
-    "networkPolicy": { "defaultAction": "Allow" }
-  }'
-```
-
-### Get a proxied endpoint
-
-```bash
-curl "http://localhost:5237/v1/sandboxes/<id>/endpoints/80?useServerProxy=true" \
-  -H "OPEN-SANDBOX-API-KEY: dev-sandbox-key"
-```
-
-### Execute a command
-
-```bash
-curl -X POST http://localhost:5237/v1/sandboxes/<id>/exec \
-  -H "Content-Type: application/json" \
-  -H "OPEN-SANDBOX-API-KEY: dev-sandbox-key" \
-  -d '{ "command": "echo hello" }'
-```
-
-## .NET SDK Example
-
-```csharp
-using OpenSandbox.Sdk;
-using OpenSandbox.Sdk.Models;
-
-var client = new OpenSandboxClient(
-    new HttpClient(),
-    new OpenSandboxClientOptions
-    {
-        BaseUrl = "http://localhost:5237",
-        AuthenticationMode = OpenSandboxAuthenticationMode.ApiKey,
-        ApiKey = "dev-sandbox-key"
-    });
-
-var created = await client.CreateSandboxAsync(new CreateSandboxRequest
-{
-    Image = new SandboxImageReference { Uri = "nginx:latest" },
-    Timeout = 600
-});
-
-var endpoint = await client.GetSandboxEndpointAsync(created.Id, 80, useServerProxy: true);
-Console.WriteLine(endpoint?.Url);
-```
-
-### DI registration
-
-```csharp
-using OpenSandbox.Sdk;
-using OpenSandbox.Sdk.Extensions;
-
-services.AddOpenSandboxSdk(options =>
-{
-    options.BaseUrl = "http://localhost:5237";
-    options.AuthenticationMode = OpenSandboxAuthenticationMode.ApiKey;
-    options.ApiKey = "dev-sandbox-key";
-});
-```
-
 ## Development
 
 ```bash
 dotnet build OpenSandbox.slnx
 dotnet test OpenSandbox.slnx
-dotnet run --project samples/dotnet/OpenSandbox.Sample
+dotnet run --project samples/dotnet/OpenSandbox.Sample -f net11.0
 ```
-
-Useful environment variables for the sample:
-- `OPEN_SANDBOX_BASE_URL`
-- `OPEN_SANDBOX_API_KEY`
-- `OPEN_SANDBOX_BEARER_TOKEN`
-- `OPEN_SANDBOX_SAMPLE_MODE`
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=AIDotNet/OpenSandbox&type=Date)](https://star-history.com/#AIDotNet/OpenSandbox&Date)
 
 ## License
 
