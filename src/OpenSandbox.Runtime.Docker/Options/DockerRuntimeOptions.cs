@@ -4,14 +4,55 @@ public sealed class DockerRuntimeOptions
 {
     public const string SectionName = "DockerRuntime";
 
-    public string DockerCommand { get; set; } = "docker";
+    /// <summary>
+    /// Docker Engine endpoint URI (e.g. unix:///var/run/docker.sock, npipe:////./pipe/docker_engine, http://127.0.0.1:2375).
+    /// When empty, falls back to DOCKER_HOST environment variable, then platform default socket/pipe.
+    /// </summary>
+    public string? Endpoint { get; set; }
+
+    /// <summary>
+    /// Docker Engine REST API version prefix (e.g. v1.43).
+    /// </summary>
+    public string ApiVersion { get; set; } = "v1.43";
 
     /// <summary>
     /// Name of the shared Docker network used by sandboxes created with networkPolicy.defaultAction = "Internal".
-    /// Created on demand with --internal (no outbound access, container-to-container allowed).
+    /// Created on demand with --internal (no outbound access).
     /// </summary>
     public string InternalNetworkName { get; set; } = "opensandbox-internal";
 
+    /// <summary>
+    /// When true, sandboxes using networkPolicy.defaultAction = "Internal" receive a dedicated per-sandbox
+    /// internal Docker network ("opensandbox-net-{id}") to prevent lateral container-to-container traffic.
+    /// </summary>
+    public bool IsolateInternalNetworkPerSandbox { get; set; }
+
+    /// <summary>
+    /// Proxy upstream resolution mode: Auto (published port first, then container IP for dynamic ports),
+    /// ContainerIp (always route to container IP), or PublishedPort (only pre-published ports).
+    /// </summary>
+    public string ProxyResolutionMode { get; set; } = "Auto";
+
+    /// <summary>
+    /// Maximum allowed file size in bytes for ReadFile / WriteFile operations. Default 50 MiB.
+    /// </summary>
+    public long MaxFileSizeBytes { get; set; } = 50 * 1024 * 1024;
+
+    /// <summary>
+    /// Optional allowlist of host directory roots permitted for bind mounts.
+    /// When empty and AllowUnrestrictedHostVolumes is false, host bind mounts are rejected.
+    /// </summary>
+    public List<string> AllowedHostVolumeRoots { get; set; } = [];
+
+    /// <summary>
+    /// Explicit opt-in to permit host bind mounts without AllowedHostVolumeRoots filtering. Not recommended in production.
+    /// </summary>
+    public bool AllowUnrestrictedHostVolumes { get; set; }
+
+    /// <summary>
+    /// Ports pre-published to random host ports when creating containers on non-isolated networks.
+    /// Additional ports remain reachable dynamically via container IP when ProxyResolutionMode is Auto or ContainerIp.
+    /// </summary>
     public List<int> PublishedPorts { get; set; } =
     [
         80,
@@ -24,7 +65,56 @@ public sealed class DockerRuntimeOptions
         8000,
         8080,
         8081,
-        8787,
-        18789
+        8787
     ];
+
+    public DockerSecurityOptions Security { get; set; } = new();
+}
+
+public sealed class DockerSecurityOptions
+{
+    /// <summary>
+    /// Drops all Linux capabilities (--cap-drop=ALL) by default.
+    /// </summary>
+    public bool DropAllCapabilities { get; set; } = true;
+
+    /// <summary>
+    /// Prevents processes from gaining new privileges (--security-opt=no-new-privileges:true).
+    /// </summary>
+    public bool NoNewPrivileges { get; set; } = true;
+
+    /// <summary>
+    /// Maximum number of PIDs inside the container to mitigate fork bombs. Null or &lt;= 0 disables.
+    /// </summary>
+    public long? PidsLimit { get; set; } = 256;
+
+    /// <summary>
+    /// When true and a memory limit is configured, sets MemorySwap equal to Memory to disable swap overflow.
+    /// </summary>
+    public bool DisableSwap { get; set; } = true;
+
+    /// <summary>
+    /// Mounts the container root filesystem as read-only when true.
+    /// </summary>
+    public bool ReadonlyRootfs { get; set; }
+
+    /// <summary>
+    /// Optional OCI runtime name (e.g. "runsc" for gVisor, "kata-runtime" for Kata Containers).
+    /// </summary>
+    public string? Runtime { get; set; }
+
+    /// <summary>
+    /// Optional default user inside the container (e.g. "1000:1000").
+    /// </summary>
+    public string? DefaultUser { get; set; }
+
+    /// <summary>
+    /// Blocks well-known cloud metadata hostnames via container ExtraHosts by default.
+    /// </summary>
+    public bool BlockCloudMetadata { get; set; } = true;
+
+    /// <summary>
+    /// Optional HTTP/HTTPS egress proxy endpoint injected as HTTP_PROXY/HTTPS_PROXY when egress rules are configured.
+    /// </summary>
+    public string? EgressProxyEndpoint { get; set; }
 }

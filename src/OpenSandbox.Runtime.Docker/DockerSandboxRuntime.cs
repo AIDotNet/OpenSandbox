@@ -1,6 +1,8 @@
-using System.Diagnostics;
+using System.Formats.Tar;
 using System.Globalization;
+using System.Net;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -8,219 +10,376 @@ using Microsoft.Extensions.Options;
 using OpenSandbox.Abstractions;
 using OpenSandbox.Abstractions.Contracts;
 using OpenSandbox.Abstractions.Services;
+using OpenSandbox.Runtime.Docker.Engine;
 using OpenSandbox.Runtime.Docker.Options;
 
 namespace OpenSandbox.Runtime.Docker;
 
-public sealed class DockerSandboxRuntime : ISandboxRuntime
+public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
 {
+    private const string ManagedLabelKey = "opensandbox.managed";
+    private const string ManagedLabelFilter = "opensandbox.managed=true";
+    private const string SandboxIdLabelKey = "opensandbox.id";
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
     private readonly DockerRuntimeOptions _options;
     private readonly ILogger<DockerSandboxRuntime> _logger;
+    private readonly DockerEngineClient _client;
+    private readonly bool _ownsClient;
 
     public DockerSandboxRuntime(IOptions<DockerRuntimeOptions> options, ILogger<DockerSandboxRuntime> logger)
     {
         _options = options.Value;
         _logger = logger;
+        _client = new DockerEngineClient(_options);
+        _ownsClient = true;
+    }
+
+    internal DockerSandboxRuntime(
+        DockerRuntimeOptions options,
+        ILogger<DockerSandboxRuntime> logger,
+        DockerEngineClient client)
+    {
+        _options = options;
+        _logger = logger;
+        _client = client;
+        _ownsClient = false;
     }
 
     public async Task<string> CreateAsync(SandboxRecord record, CancellationToken cancellationToken)
     {
-        var arguments = new List<string>
-        {
-            "run",
-            "-d",
-            "--name", record.ContainerName,
-            "--label", "opensandbox.managed=true",
-            "--label", $"opensandbox.id={record.Id}"
-        };
-
         var networkMode = ResolveNetworkMode(record.NetworkPolicy);
+        EgressPolicyEvaluator.Validate(record.NetworkPolicy);
+
+        var hostNetworkMode = "bridge";
+        string? dedicatedInternalNetwork = null;
         if (networkMode == SandboxNetworkMode.None)
         {
-            // --network none conflicts with --publish, and an isolated sandbox has no reachable endpoints anyway.
-            arguments.Add("--network");
-            arguments.Add("none");
+            hostNetworkMode = "none";
         }
-        else
+        else if (networkMode == SandboxNetworkMode.Internal)
         {
-            foreach (var port in _options.PublishedPorts.Distinct())
+            if (_options.IsolateInternalNetworkPerSandbox)
             {
-                arguments.Add("-p");
-                arguments.Add($"0:{port}");
+                dedicatedInternalNetwork = $"opensandbox-net-{record.Id}";
+                await _client.EnsureInternalNetworkAsync(dedicatedInternalNetwork, cancellationToken);
+                hostNetworkMode = dedicatedInternalNetwork;
             }
-
-            if (networkMode == SandboxNetworkMode.Internal)
+            else
             {
-                var networkName = await EnsureInternalNetworkAsync(cancellationToken);
-                arguments.Add("--network");
-                arguments.Add(networkName);
+                await _client.EnsureInternalNetworkAsync(_options.InternalNetworkName, cancellationToken);
+                hostNetworkMode = _options.InternalNetworkName;
             }
         }
 
-        var cpuLimit = ConvertCpu(record.ResourceLimits?.Cpu);
-        if (!string.IsNullOrWhiteSpace(cpuLimit))
+        var exposedPorts = new Dictionary<string, object>();
+        var portBindings = new Dictionary<string, List<Dictionary<string, string>>>();
+        if (networkMode != SandboxNetworkMode.None)
         {
-            arguments.Add("--cpus");
-            arguments.Add(cpuLimit);
-        }
-
-        var memoryLimit = ConvertMemory(record.ResourceLimits?.Memory);
-        if (!string.IsNullOrWhiteSpace(memoryLimit))
-        {
-            arguments.Add("--memory");
-            arguments.Add(memoryLimit);
-        }
-
-        if (record.Env != null)
-        {
-            foreach (var item in record.Env)
+            foreach (var port in _options.PublishedPorts.Where(static p => p > 0).Distinct())
             {
-                arguments.Add("-e");
-                arguments.Add($"{item.Key}={item.Value}");
+                var key = $"{port}/tcp";
+                exposedPorts[key] = new { };
+                portBindings[key] = [new Dictionary<string, string> { ["HostPort"] = string.Empty }];
             }
+        }
+
+        var nanoCpus = ConvertCpuToNanoCpus(record.ResourceLimits?.Cpu);
+        var memoryBytes = ConvertMemoryToBytes(record.ResourceLimits?.Memory);
+        long? memorySwap = memoryBytes.HasValue && _options.Security.DisableSwap
+            ? memoryBytes.Value
+            : null;
+
+        var binds = BuildValidatedBinds(record.Volumes);
+
+        var labels = new Dictionary<string, string>
+        {
+            [ManagedLabelKey] = "true",
+            [SandboxIdLabelKey] = record.Id
+        };
+        if (dedicatedInternalNetwork != null)
+        {
+            labels["opensandbox.internal_network"] = dedicatedInternalNetwork;
+        }
+
+        if (record.NetworkPolicy?.EgressRules is { Count: > 0 })
+        {
+            labels["opensandbox.egress.rules"] = JsonSerializer.Serialize(record.NetworkPolicy.EgressRules, JsonOptions);
         }
 
         if (record.Metadata != null)
         {
             foreach (var item in record.Metadata)
             {
-                arguments.Add("--label");
-                arguments.Add($"opensandbox.meta.{item.Key}={item.Value}");
+                labels[$"opensandbox.meta.{item.Key}"] = item.Value;
             }
         }
 
-        if (record.Volumes != null)
+        var envMap = record.Env != null
+            ? new Dictionary<string, string>(record.Env, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(_options.Security.EgressProxyEndpoint)
+            && record.NetworkPolicy?.EgressRules is { Count: > 0 })
         {
-            foreach (var volume in record.Volumes)
+            var proxyUrl = _options.Security.EgressProxyEndpoint.Trim();
+            envMap.TryAdd("HTTP_PROXY", proxyUrl);
+            envMap.TryAdd("HTTPS_PROXY", proxyUrl);
+            envMap.TryAdd("http_proxy", proxyUrl);
+            envMap.TryAdd("https_proxy", proxyUrl);
+        }
+
+        var env = envMap.Count > 0 ? envMap.Select(static item => $"{item.Key}={item.Value}").ToList() : null;
+        var entrypoint = record.Entrypoint.Count > 0 ? new List<string> { record.Entrypoint[0] } : null;
+        var cmd = record.Entrypoint.Count > 1 ? record.Entrypoint.Skip(1).ToList() : null;
+
+        var securityOpts = _options.Security.NoNewPrivileges
+            ? new List<string> { "no-new-privileges:true" }
+            : null;
+        var capDrop = _options.Security.DropAllCapabilities
+            ? new List<string> { "ALL" }
+            : null;
+
+        var blockMetadata = record.NetworkPolicy?.BlockCloudMetadata ?? _options.Security.BlockCloudMetadata;
+        var extraHosts = blockMetadata && networkMode != SandboxNetworkMode.None
+            ? new List<string>
             {
-                if (string.IsNullOrWhiteSpace(volume.MountPath) || string.IsNullOrWhiteSpace(volume.Host?.Path))
-                {
-                    continue;
-                }
-
-                var hostPath = volume.Host.Path;
-                if (!string.IsNullOrWhiteSpace(volume.SubPath))
-                {
-                    hostPath = Path.Combine(hostPath, volume.SubPath);
-                }
-
-                var mount = $"{hostPath}:{volume.MountPath}";
-                if (volume.ReadOnly == true)
-                {
-                    mount += ":ro";
-                }
-
-                arguments.Add("-v");
-                arguments.Add(mount);
+                "metadata.google.internal:127.0.0.1",
+                "metadata.goog:127.0.0.1",
+                "metadata.azure.internal:127.0.0.1"
             }
-        }
+            : null;
 
-        if (record.Entrypoint.Count > 0)
+        var createPayload = new Dictionary<string, object?>
         {
-            arguments.Add("--entrypoint");
-            arguments.Add(record.Entrypoint[0]);
-        }
+            ["Image"] = record.Image,
+            ["User"] = string.IsNullOrWhiteSpace(_options.Security.DefaultUser) ? null : _options.Security.DefaultUser,
+            ["Env"] = env,
+            ["Labels"] = labels,
+            ["Entrypoint"] = entrypoint,
+            ["Cmd"] = cmd,
+            ["ExposedPorts"] = exposedPorts.Count > 0 ? exposedPorts : null,
+            ["HostConfig"] = new Dictionary<string, object?>
+            {
+                ["NetworkMode"] = hostNetworkMode,
+                ["PortBindings"] = portBindings.Count > 0 ? portBindings : null,
+                ["NanoCpus"] = nanoCpus,
+                ["Memory"] = memoryBytes,
+                ["MemorySwap"] = memorySwap,
+                ["Binds"] = binds.Count > 0 ? binds : null,
+                ["CapDrop"] = capDrop,
+                ["SecurityOpt"] = securityOpts,
+                ["PidsLimit"] = _options.Security.PidsLimit is > 0 ? _options.Security.PidsLimit : null,
+                ["ReadonlyRootfs"] = _options.Security.ReadonlyRootfs ? true : null,
+                ["Runtime"] = string.IsNullOrWhiteSpace(_options.Security.Runtime) ? null : _options.Security.Runtime,
+                ["ExtraHosts"] = extraHosts
+            }
+        };
 
-        arguments.Add(record.Image);
-
-        if (record.Entrypoint.Count > 1)
+        DockerContainerCreateResponse created;
+        try
         {
-            arguments.AddRange(record.Entrypoint.Skip(1));
+            created = await _client.CreateContainerAsync(record.ContainerName, createPayload, cancellationToken);
+        }
+        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            _logger.LogInformation("Image {Image} not found locally; pulling from registry via Docker Engine API.", record.Image);
+            await _client.PullImageAsync(record.Image, cancellationToken);
+            created = await _client.CreateContainerAsync(record.ContainerName, createPayload, cancellationToken);
         }
 
-        var result = await ExecuteProcessAsync(arguments, cancellationToken, throwOnError: true);
-        return result.StdOut.Trim();
+        try
+        {
+            await _client.StartContainerAsync(created.Id, cancellationToken);
+        }
+        catch
+        {
+            try
+            {
+                await _client.DeleteContainerAsync(created.Id, CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            throw;
+        }
+
+        return created.Id;
     }
 
     public async Task DeleteAsync(string containerName, CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["rm", "-f", containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && !ContainsNoSuchContainer(result.StdErr))
+        string? dedicatedNetwork = null;
+        if (_options.IsolateInternalNetworkPerSandbox)
         {
-            throw new InvalidOperationException($"Failed to delete Docker container: {result.StdErr}");
+            try
+            {
+                var inspected = await _client.InspectContainerAsync(containerName, cancellationToken);
+                if (inspected?.Config?.Labels != null
+                    && inspected.Config.Labels.TryGetValue("opensandbox.internal_network", out var netName))
+                {
+                    dedicatedNetwork = netName;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        await _client.DeleteContainerAsync(containerName, cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(dedicatedNetwork))
+        {
+            try
+            {
+                await _client.DeleteNetworkAsync(dedicatedNetwork, cancellationToken);
+            }
+            catch
+            {
+            }
         }
     }
 
-    public async Task PauseAsync(string containerName, CancellationToken cancellationToken)
+    public Task PauseAsync(string containerName, CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["pause", containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && !ContainsAlreadyPaused(result.StdErr))
-        {
-            throw new InvalidOperationException($"Failed to pause Docker container: {result.StdErr}");
-        }
+        return _client.PauseContainerAsync(containerName, cancellationToken);
     }
 
-    public async Task ResumeAsync(string containerName, CancellationToken cancellationToken)
+    public Task ResumeAsync(string containerName, CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["unpause", containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && !ContainsNotPaused(result.StdErr))
-        {
-            throw new InvalidOperationException($"Failed to resume Docker container: {result.StdErr}");
-        }
+        return _client.UnpauseContainerAsync(containerName, cancellationToken);
     }
 
     public async Task RestartAsync(string containerName, CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["restart", containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0)
+        try
         {
-            if (ContainsNoSuchContainer(result.StdErr))
-            {
-                throw new InvalidOperationException("Docker container not found.");
-            }
-
-            throw new InvalidOperationException($"Failed to restart Docker container: {result.StdErr}");
+            await _client.RestartContainerAsync(containerName, cancellationToken);
+        }
+        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new SandboxNotFoundException("Docker container not found.", innerException: ex);
         }
     }
 
-    public async Task<SandboxRuntimeState?> InspectAsync(string containerName, CancellationToken cancellationToken)
+    public async Task<SandboxSnapshotResult?> SnapshotAsync(
+        string containerName,
+        SandboxSnapshotRequest request,
+        CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["inspect", containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0)
+        if (string.IsNullOrWhiteSpace(request.Repository))
         {
-            if (ContainsNoSuchContainer(result.StdErr))
-            {
-                return null;
-            }
-
-            throw new InvalidOperationException($"Failed to inspect Docker container: {result.StdErr}");
+            throw new SandboxValidationException("snapshot repository is required.");
         }
 
-        var items = JsonSerializer.Deserialize<List<DockerInspectResponse>>(result.StdOut, JsonOptions);
-        var item = items?.FirstOrDefault();
-        if (item == null)
+        var repo = request.Repository.Trim().ToLowerInvariant();
+        var tag = string.IsNullOrWhiteSpace(request.Tag) ? "latest" : request.Tag.Trim();
+        var imageId = await _client.CommitContainerAsync(
+            containerName,
+            repo,
+            tag,
+            request.Comment,
+            request.PauseContainer,
+            cancellationToken);
+        if (string.IsNullOrWhiteSpace(imageId))
         {
             return null;
         }
 
-        var state = MapState(item.State);
-        state.ContainerId = item.Id;
+        return new SandboxSnapshotResult
+        {
+            ImageId = imageId,
+            ImageUri = $"{repo}:{tag}",
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+    }
+
+    public async Task<SandboxRuntimeState?> InspectAsync(string containerName, CancellationToken cancellationToken)
+    {
+        var inspect = await _client.InspectContainerAsync(containerName, cancellationToken);
+        if (inspect == null)
+        {
+            return null;
+        }
+
+        var state = MapState(inspect.State);
+        state.ContainerId = inspect.Id;
+        state.IpAddress = ExtractContainerIp(inspect.NetworkSettings);
         return state;
     }
 
     public async Task<int?> GetPublishedPortAsync(string containerName, int containerPort, CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["port", containerName, $"{containerPort}/tcp"], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0)
+        var inspect = await _client.InspectContainerAsync(containerName, cancellationToken);
+        return inspect == null ? null : ExtractPublishedPort(inspect.NetworkSettings, containerPort);
+    }
+
+    public async Task<SandboxProxyTarget?> ResolveProxyTargetAsync(
+        string containerName,
+        int containerPort,
+        string fallbackHost,
+        CancellationToken cancellationToken)
+    {
+        var inspect = await _client.InspectContainerAsync(containerName, cancellationToken);
+        if (inspect == null)
         {
-            return ContainsNoSuchContainer(result.StdErr) ? null : null;
+            return null;
         }
 
-        var lines = result.StdOut.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        foreach (var line in lines)
+        var state = MapState(inspect.State);
+        if (!string.Equals(state.State, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase))
         {
-            var separator = line.LastIndexOf(':');
-            if (separator < 0)
-            {
-                continue;
-            }
+            return null;
+        }
 
-            var portText = line[(separator + 1)..].Trim();
-            if (int.TryParse(portText, out var port))
+        var mode = (_options.ProxyResolutionMode ?? "Auto").Trim();
+        var publishedPort = ExtractPublishedPort(inspect.NetworkSettings, containerPort);
+        var containerIp = ExtractContainerIp(inspect.NetworkSettings);
+
+        if (string.Equals(mode, "ContainerIp", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.IsNullOrWhiteSpace(containerIp)
+                ? null
+                : new SandboxProxyTarget
+                {
+                    BaseUri = $"http://{containerIp}:{containerPort}",
+                    Port = containerPort,
+                    IsContainerIp = true
+                };
+        }
+
+        if (string.Equals(mode, "PublishedPort", StringComparison.OrdinalIgnoreCase))
+        {
+            return publishedPort == null
+                ? null
+                : new SandboxProxyTarget
+                {
+                    BaseUri = $"http://{fallbackHost}:{publishedPort.Value}",
+                    Port = publishedPort.Value,
+                    IsContainerIp = false
+                };
+        }
+
+        // Auto mode: prefer published host port when available, otherwise route directly to container IP for dynamic ports.
+        if (publishedPort != null)
+        {
+            return new SandboxProxyTarget
             {
-                return port;
-            }
+                BaseUri = $"http://{fallbackHost}:{publishedPort.Value}",
+                Port = publishedPort.Value,
+                IsContainerIp = false
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(containerIp))
+        {
+            return new SandboxProxyTarget
+            {
+                BaseUri = $"http://{containerIp}:{containerPort}",
+                Port = containerPort,
+                IsContainerIp = true
+            };
         }
 
         return null;
@@ -228,68 +387,204 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
 
     public async Task<SandboxRuntimeUsage?> GetUsageAsync(string containerName, CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["stats", "--no-stream", "--format", "{{json .}}", containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0)
-        {
-            if (ContainsNoSuchContainer(result.StdErr))
-            {
-                return null;
-            }
-
-            throw new InvalidOperationException($"Failed to read Docker stats: {result.StdErr}");
-        }
-
-        var json = result.StdOut.Trim();
-        if (string.IsNullOrWhiteSpace(json))
+        var stats = await _client.GetContainerStatsAsync(containerName, cancellationToken);
+        if (stats == null)
         {
             return null;
         }
 
-        var item = JsonSerializer.Deserialize<DockerStatsResponse>(json, JsonOptions);
-        if (item == null)
-        {
-            return null;
-        }
+        var cpuPercent = ComputeCpuPercent(stats);
+        var (memUsageBytes, memLimitBytes, memPercent) = ComputeMemoryStats(stats);
 
-        var (memoryUsage, memoryLimit) = ParseMemoryUsage(item.MemoryUsage);
         return new SandboxRuntimeUsage
         {
-            CpuPercent = ParsePercent(item.CpuPercent),
-            MemoryPercent = ParsePercent(item.MemoryPercent),
-            MemoryUsage = memoryUsage,
-            MemoryLimit = memoryLimit,
+            CpuPercent = cpuPercent,
+            MemoryPercent = memPercent,
+            MemoryUsage = memUsageBytes.HasValue ? FormatBytes(memUsageBytes.Value) : null,
+            MemoryLimit = memLimitBytes.HasValue ? FormatBytes(memLimitBytes.Value) : null,
             CollectedAt = DateTimeOffset.UtcNow
         };
     }
 
-    public async Task<SandboxCommandResult?> ExecuteAsync(string containerName, string command, CancellationToken cancellationToken)
+    public async Task<SandboxCommandResult?> ExecuteAsync(
+        string containerName,
+        SandboxCommandRequest request,
+        CancellationToken cancellationToken)
     {
-        var result = await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", command], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && ContainsNoSuchContainer(result.StdErr))
+        using var timeoutCts = request.TimeoutSeconds is > 0
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts != null)
         {
-            return null;
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(request.TimeoutSeconds!.Value));
         }
 
-        return new SandboxCommandResult
+        var effectiveToken = timeoutCts?.Token ?? cancellationToken;
+        var execPayload = new Dictionary<string, object?>
         {
-            ExitCode = result.ExitCode,
-            StdOut = result.StdOut,
-            StdErr = result.StdErr
+            ["AttachStdin"] = false,
+            ["AttachStdout"] = true,
+            ["AttachStderr"] = true,
+            ["Tty"] = false,
+            ["Cmd"] = new[] { "sh", "-lc", request.Command },
+            ["WorkingDir"] = string.IsNullOrWhiteSpace(request.WorkingDirectory) ? null : request.WorkingDirectory,
+            ["Env"] = request.Env?.Select(static kv => $"{kv.Key}={kv.Value}").ToList(),
+            ["User"] = string.IsNullOrWhiteSpace(request.User) ? null : request.User
+        };
+
+        try
+        {
+            var execId = await _client.CreateExecAsync(containerName, execPayload, effectiveToken);
+            if (string.IsNullOrWhiteSpace(execId))
+            {
+                return null;
+            }
+
+            var (stdOut, stdErr) = await _client.StartExecAndReadAsync(execId, effectiveToken);
+            var inspected = await _client.InspectExecAsync(execId, effectiveToken);
+            return new SandboxCommandResult
+            {
+                ExitCode = inspected?.ExitCode ?? 0,
+                StdOut = stdOut,
+                StdErr = stdErr
+            };
+        }
+        catch (OperationCanceledException) when (timeoutCts != null && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Command execution timed out after {request.TimeoutSeconds} seconds.");
+        }
+    }
+
+    public async IAsyncEnumerable<SandboxCommandStreamEvent> ExecuteStreamAsync(
+        string containerName,
+        SandboxCommandRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        using var timeoutCts = request.TimeoutSeconds is > 0
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        timeoutCts?.CancelAfter(TimeSpan.FromSeconds(request.TimeoutSeconds!.Value));
+        var effectiveToken = timeoutCts?.Token ?? cancellationToken;
+
+        var execPayload = new Dictionary<string, object?>
+        {
+            ["AttachStdin"] = false,
+            ["AttachStdout"] = true,
+            ["AttachStderr"] = true,
+            ["Tty"] = false,
+            ["Cmd"] = new[] { "sh", "-lc", request.Command },
+            ["WorkingDir"] = string.IsNullOrWhiteSpace(request.WorkingDirectory) ? null : request.WorkingDirectory,
+            ["Env"] = request.Env?.Select(static kv => $"{kv.Key}={kv.Value}").ToList(),
+            ["User"] = string.IsNullOrWhiteSpace(request.User) ? null : request.User
+        };
+
+        var execId = await _client.CreateExecAsync(containerName, execPayload, effectiveToken);
+        if (string.IsNullOrWhiteSpace(execId))
+        {
+            throw new SandboxNotFoundException("Docker container not found.");
+        }
+
+        using var response = await _client.StartExecStreamResponseAsync(execId, effectiveToken);
+        await using var stream = await response.Content.ReadAsStreamAsync(effectiveToken);
+        await foreach (var (streamType, data) in DockerStreamDemuxer.StreamDemuxedChunksAsync(stream, effectiveToken))
+        {
+            yield return new SandboxCommandStreamEvent
+            {
+                Type = streamType,
+                Data = data
+            };
+        }
+
+        var inspected = await _client.InspectExecAsync(execId, effectiveToken);
+        yield return new SandboxCommandStreamEvent
+        {
+            Type = "exit",
+            ExitCode = inspected?.ExitCode ?? 0
         };
     }
 
-    public async Task<IReadOnlyCollection<SandboxFileEntry>> ListFilesAsync(string containerName, string path, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<SandboxFileSearchMatch>> SearchFilesAsync(
+        string containerName,
+        SandboxFileSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        var rootPath = NormalizeContainerPath(request.RootPath);
+        var maxResults = Math.Clamp(request.MaxResults <= 0 ? 100 : request.MaxResults, 1, 1000);
+
+        if (string.IsNullOrWhiteSpace(request.NamePattern) && string.IsNullOrWhiteSpace(request.ContentPattern))
+        {
+            throw new SandboxValidationException("Either namePattern or contentPattern must be provided.");
+        }
+
+        string command;
+        var isContentSearch = !string.IsNullOrWhiteSpace(request.ContentPattern);
+        if (isContentSearch)
+        {
+            var includeArg = !string.IsNullOrWhiteSpace(request.NamePattern)
+                ? $" --include={EscapeShellArgument(request.NamePattern)}"
+                : string.Empty;
+            command = $"if [ ! -e {EscapeShellArgument(rootPath)} ]; then exit 2; fi; grep -rnF{includeArg} -- {EscapeShellArgument(request.ContentPattern!)} {EscapeShellArgument(rootPath)} 2>/dev/null | head -n {maxResults}; true";
+        }
+        else
+        {
+            command = $"if [ ! -e {EscapeShellArgument(rootPath)} ]; then exit 2; fi; find {EscapeShellArgument(rootPath)} -name {EscapeShellArgument(request.NamePattern!)} 2>/dev/null | head -n {maxResults}; true";
+        }
+
+        var result = await ExecuteAsync(containerName, new SandboxCommandRequest { Command = command }, cancellationToken);
+        if (result == null)
+        {
+            throw new SandboxNotFoundException("Docker container not found.");
+        }
+
+        if (result.ExitCode == 2)
+        {
+            throw new DirectoryNotFoundException($"Path not found: {rootPath}");
+        }
+
+        var matches = new List<SandboxFileSearchMatch>();
+        var lines = result.StdOut.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var line in lines)
+        {
+            if (isContentSearch)
+            {
+                var firstColon = line.IndexOf(':');
+                var secondColon = firstColon >= 0 ? line.IndexOf(':', firstColon + 1) : -1;
+                if (firstColon > 0 && secondColon > firstColon
+                    && int.TryParse(line[(firstColon + 1)..secondColon], NumberStyles.Integer, CultureInfo.InvariantCulture, out var lineNo))
+                {
+                    matches.Add(new SandboxFileSearchMatch
+                    {
+                        Path = line[..firstColon],
+                        LineNumber = lineNo,
+                        LineText = line[(secondColon + 1)..]
+                    });
+                }
+            }
+            else
+            {
+                matches.Add(new SandboxFileSearchMatch { Path = line });
+            }
+        }
+
+        return matches;
+    }
+
+    public async Task<IReadOnlyCollection<SandboxFileEntry>> ListFilesAsync(
+        string containerName,
+        string path,
+        CancellationToken cancellationToken)
     {
         var normalizedPath = NormalizeContainerPath(path);
         var command = $"target={EscapeShellArgument(normalizedPath)}; if [ ! -d \"$target\" ]; then exit 2; fi; for entry in \"$target\"/* \"$target\"/.[!.]*; do [ -e \"$entry\" ] || continue; name=$(basename \"$entry\"); if [ -d \"$entry\" ]; then modified=$(stat -c %Y \"$entry\" 2>/dev/null || echo 0); printf 'D\\t%s\\t%s\\n' \"$name\" \"$modified\"; else size=$(wc -c < \"$entry\" 2>/dev/null || echo 0); modified=$(stat -c %Y \"$entry\" 2>/dev/null || echo 0); printf 'F\\t%s\\t%s\\t%s\\n' \"$name\" \"$size\" \"$modified\"; fi; done";
-        var result = await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", command], cancellationToken, throwOnError: false);
+
+        var result = await ExecuteAsync(containerName, new SandboxCommandRequest { Command = command }, cancellationToken);
+        if (result == null)
+        {
+            return [];
+        }
+
         if (result.ExitCode != 0)
         {
-            if (ContainsNoSuchContainer(result.StdErr))
-            {
-                return [];
-            }
-
             if (result.ExitCode == 2 || ContainsNoSuchPath(result.StdErr))
             {
                 throw new DirectoryNotFoundException($"Directory not found: {normalizedPath}");
@@ -310,10 +605,11 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
 
             var isDirectory = string.Equals(parts[0], "D", StringComparison.OrdinalIgnoreCase);
             var name = parts[1];
-            if (name == "." || name == "..")
+            if (name is "." or "..")
             {
                 continue;
             }
+
             long? size = !isDirectory && parts.Length >= 4 && long.TryParse(parts[2], out var parsedSize) ? parsedSize : null;
             var modifiedRaw = isDirectory ? parts[2] : parts[3];
             DateTimeOffset? modifiedAt = long.TryParse(modifiedRaw, out var unixSeconds) && unixSeconds > 0
@@ -330,83 +626,146 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
             });
         }
 
-        return items.OrderByDescending(item => item.IsDirectory).ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        return items
+            .OrderByDescending(static item => item.IsDirectory)
+            .ThenBy(static item => item.Name, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 
-    public async Task<SandboxFileReadResult?> ReadFileAsync(string containerName, string path, CancellationToken cancellationToken)
+    public async Task<SandboxFileReadResult?> ReadFileAsync(
+        string containerName,
+        string path,
+        CancellationToken cancellationToken)
     {
         var normalizedPath = NormalizeContainerPath(path);
-        var tempRoot = Path.Combine(Path.GetTempPath(), "opensandbox-read", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempRoot);
-        try
+        using var response = await _client.GetArchiveAsync(containerName, normalizedPath, cancellationToken);
+        if (response == null)
         {
-            var destinationPath = Path.Combine(tempRoot, Path.GetFileName(normalizedPath.TrimEnd('/')));
-            var result = await ExecuteProcessAsync(["cp", $"{containerName}:{normalizedPath}", destinationPath], cancellationToken, throwOnError: false);
-            if (result.ExitCode != 0)
-            {
-                if (ContainsNoSuchContainer(result.StdErr) || ContainsNoSuchPath(result.StdErr))
-                {
-                    return null;
-                }
+            return null;
+        }
 
-                throw new InvalidOperationException($"Failed to read file: {result.StdErr}");
+        await using var archiveStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await using var tarReader = new TarReader(archiveStream);
+
+        while (await tarReader.GetNextEntryAsync(copyData: false, cancellationToken) is { } entry)
+        {
+            if (entry.EntryType is TarEntryType.Directory)
+            {
+                throw new SandboxValidationException($"Path '{normalizedPath}' is a directory, not a file.");
             }
 
-            if (!File.Exists(destinationPath))
+            if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
             {
-                return null;
+                continue;
+            }
+
+            if (_options.MaxFileSizeBytes > 0 && entry.Length > _options.MaxFileSizeBytes)
+            {
+                throw new SandboxValidationException(
+                    $"File '{normalizedPath}' exceeds the maximum allowed size of {_options.MaxFileSizeBytes} bytes.");
+            }
+
+            using var contentStream = new MemoryStream(entry.Length > 0 && entry.Length <= int.MaxValue ? (int)entry.Length : 0);
+            if (entry.DataStream != null)
+            {
+                await CopyWithLimitAsync(entry.DataStream, contentStream, _options.MaxFileSizeBytes, cancellationToken);
+            }
+
+            var fileName = Path.GetFileName(normalizedPath.TrimEnd('/'));
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                fileName = Path.GetFileName(entry.Name.TrimEnd('/'));
             }
 
             return new SandboxFileReadResult
             {
                 Path = normalizedPath,
-                FileName = Path.GetFileName(destinationPath),
-                Content = await File.ReadAllBytesAsync(destinationPath, cancellationToken)
+                FileName = fileName,
+                Content = contentStream.ToArray()
             };
         }
-        finally
-        {
-            TryDeleteDirectory(tempRoot);
-        }
+
+        return null;
     }
 
-    public async Task WriteFileAsync(string containerName, string path, byte[] content, CancellationToken cancellationToken)
+    public async Task WriteFileAsync(
+        string containerName,
+        string path,
+        byte[] content,
+        CancellationToken cancellationToken)
     {
+        if (_options.MaxFileSizeBytes > 0 && content.LongLength > _options.MaxFileSizeBytes)
+        {
+            throw new SandboxValidationException(
+                $"File content exceeds the maximum allowed size of {_options.MaxFileSizeBytes} bytes.");
+        }
+
         var normalizedPath = NormalizeContainerPath(path);
-        var parentDirectory = Path.GetDirectoryName(normalizedPath.Replace('/', Path.DirectorySeparatorChar))?.Replace(Path.DirectorySeparatorChar, '/') ?? "/";
-        var tempRoot = Path.Combine(Path.GetTempPath(), "opensandbox-write", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempRoot);
-        var tempFile = Path.Combine(tempRoot, Path.GetFileName(normalizedPath));
-        try
+        var lastSlash = normalizedPath.LastIndexOf('/');
+        var parentDirectory = lastSlash <= 0 ? "/" : normalizedPath[..lastSlash];
+        var fileName = lastSlash >= 0 ? normalizedPath[(lastSlash + 1)..] : normalizedPath;
+        if (string.IsNullOrWhiteSpace(fileName))
         {
-            await File.WriteAllBytesAsync(tempFile, content, cancellationToken);
-            await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", $"mkdir -p {EscapeShellArgument(parentDirectory)}"], cancellationToken, throwOnError: true);
-            var copyResult = await ExecuteProcessAsync(["cp", tempFile, $"{containerName}:{normalizedPath}"], cancellationToken, throwOnError: false);
-            if (copyResult.ExitCode != 0)
+            throw new SandboxValidationException("File path must include a file name.");
+        }
+
+        var mkdirResult = await ExecuteAsync(
+            containerName,
+            new SandboxCommandRequest { Command = $"mkdir -p {EscapeShellArgument(parentDirectory)}" },
+            cancellationToken);
+        if (mkdirResult == null)
+        {
+            throw new SandboxNotFoundException("Docker container not found.");
+        }
+
+        if (mkdirResult.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"Failed to create parent directory '{parentDirectory}': {mkdirResult.StdErr}");
+        }
+
+        using var tarBuffer = new MemoryStream();
+        await using (var tarWriter = new TarWriter(tarBuffer, TarEntryFormat.Pax, leaveOpen: true))
+        {
+            var entry = new PaxTarEntry(TarEntryType.RegularFile, fileName)
             {
-                throw new InvalidOperationException($"Failed to write file: {copyResult.StdErr}");
-            }
+                Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead,
+                ModificationTime = DateTimeOffset.UtcNow,
+                DataStream = new MemoryStream(content, writable: false)
+            };
+            await tarWriter.WriteEntryAsync(entry, cancellationToken);
         }
-        finally
-        {
-            TryDeleteDirectory(tempRoot);
-        }
+
+        tarBuffer.Position = 0;
+        await _client.PutArchiveAsync(containerName, parentDirectory, tarBuffer, cancellationToken);
     }
 
     public async Task CreateDirectoryAsync(string containerName, string path, CancellationToken cancellationToken)
     {
         var normalizedPath = NormalizeContainerPath(path);
-        await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", $"mkdir -p {EscapeShellArgument(normalizedPath)}"], cancellationToken, throwOnError: true);
+        var result = await ExecuteAsync(
+            containerName,
+            new SandboxCommandRequest { Command = $"mkdir -p {EscapeShellArgument(normalizedPath)}" },
+            cancellationToken);
+        if (result == null)
+        {
+            throw new SandboxNotFoundException("Docker container not found.");
+        }
+
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"Failed to create directory: {result.StdErr}");
+        }
     }
 
     public async Task MovePathAsync(string containerName, string sourcePath, string destinationPath, CancellationToken cancellationToken)
     {
         var normalizedSourcePath = NormalizeContainerPath(sourcePath);
         var normalizedDestinationPath = NormalizeContainerPath(destinationPath);
-        var destinationDirectory = NormalizeContainerPath(Path.GetDirectoryName(normalizedDestinationPath.Replace('/', Path.DirectorySeparatorChar))?.Replace(Path.DirectorySeparatorChar, '/') ?? "/");
+        var destinationDirectory = GetParentContainerDirectory(normalizedDestinationPath);
         var command = $"mkdir -p {EscapeShellArgument(destinationDirectory)} && mv {EscapeShellArgument(normalizedSourcePath)} {EscapeShellArgument(normalizedDestinationPath)}";
-        var result = await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", command], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && !ContainsNoSuchContainer(result.StdErr))
+
+        var result = await ExecuteAsync(containerName, new SandboxCommandRequest { Command = command }, cancellationToken);
+        if (result != null && result.ExitCode != 0)
         {
             throw new InvalidOperationException($"Failed to move path: {result.StdErr}");
         }
@@ -416,10 +775,11 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
     {
         var normalizedSourcePath = NormalizeContainerPath(sourcePath);
         var normalizedDestinationPath = NormalizeContainerPath(destinationPath);
-        var destinationDirectory = NormalizeContainerPath(Path.GetDirectoryName(normalizedDestinationPath.Replace('/', Path.DirectorySeparatorChar))?.Replace(Path.DirectorySeparatorChar, '/') ?? "/");
+        var destinationDirectory = GetParentContainerDirectory(normalizedDestinationPath);
         var command = $"mkdir -p {EscapeShellArgument(destinationDirectory)} && if [ -d {EscapeShellArgument(normalizedSourcePath)} ]; then cp -R {EscapeShellArgument(normalizedSourcePath)} {EscapeShellArgument(normalizedDestinationPath)}; else cp {EscapeShellArgument(normalizedSourcePath)} {EscapeShellArgument(normalizedDestinationPath)}; fi";
-        var result = await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", command], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && !ContainsNoSuchContainer(result.StdErr))
+
+        var result = await ExecuteAsync(containerName, new SandboxCommandRequest { Command = command }, cancellationToken);
+        if (result != null && result.ExitCode != 0)
         {
             throw new InvalidOperationException($"Failed to copy path: {result.StdErr}");
         }
@@ -429,8 +789,11 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
     {
         var normalizedPath = NormalizeContainerPath(path);
         var flag = recursive ? "-rf" : "-f";
-        var result = await ExecuteProcessAsync(["exec", containerName, "sh", "-lc", $"rm {flag} {EscapeShellArgument(normalizedPath)}"], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0 && !ContainsNoSuchPath(result.StdErr) && !ContainsNoSuchContainer(result.StdErr))
+        var result = await ExecuteAsync(
+            containerName,
+            new SandboxCommandRequest { Command = $"rm {flag} {EscapeShellArgument(normalizedPath)}" },
+            cancellationToken);
+        if (result != null && result.ExitCode != 0 && !ContainsNoSuchPath(result.StdErr))
         {
             throw new InvalidOperationException($"Failed to delete path: {result.StdErr}");
         }
@@ -438,160 +801,151 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
 
     public async Task RunTerminalSessionAsync(string containerName, WebSocket webSocket, CancellationToken cancellationToken)
     {
-        if (OperatingSystem.IsWindows())
+        var execPayload = new Dictionary<string, object?>
         {
-            await RunWindowsTerminalSessionAsync(containerName, webSocket, cancellationToken);
+            ["AttachStdin"] = true,
+            ["AttachStdout"] = true,
+            ["AttachStderr"] = true,
+            ["Tty"] = true,
+            ["Env"] = new[] { "TERM=xterm-256color" },
+            ["Cmd"] = new[]
+            {
+                "sh",
+                "-lc",
+                "if command -v bash >/dev/null 2>&1; then exec bash -i; else exec sh -i; fi"
+            }
+        };
+
+        var execId = await _client.CreateExecAsync(containerName, execPayload, cancellationToken);
+        if (string.IsNullOrWhiteSpace(execId))
+        {
+            await CloseWebSocketQuietlyAsync(webSocket, "container not found");
             return;
         }
 
-        using var process = StartInteractiveProcess(["exec", "-i", containerName, "sh", "-lc", "export TERM=xterm-256color; if command -v bash >/dev/null 2>&1; then exec bash -i; else exec sh -i; fi"]);
+        await using var hijacked = await _client.OpenHijackedExecStreamAsync(execId, cancellationToken);
+        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-        using var sendLock = new SemaphoreSlim(1, 1);
-        var stdoutTask = PumpStreamToWebSocketAsync(process.StandardOutput.BaseStream, webSocket, sendLock, cancellationToken);
-        var stderrTask = PumpStreamToWebSocketAsync(process.StandardError.BaseStream, webSocket, sendLock, cancellationToken);
-        var stdinTask = PumpWebSocketToStreamAsync(webSocket, process.StandardInput, null, cancellationToken);
+        // Set a sensible initial PTY size; subsequent resize frames from the client update it dynamically.
+        _ = TryResizeExecAsync(execId, 30, 120, sessionCts.Token);
 
-        await Task.WhenAny(stdoutTask, stderrTask, stdinTask, process.WaitForExitAsync(cancellationToken));
+        var outputTask = PumpRawStreamToWebSocketAsync(hijacked.Stream, webSocket, sessionCts.Token);
+        var inputTask = PumpWebSocketToPtyStreamAsync(
+            webSocket,
+            hijacked.Stream,
+            (cols, rows) => TryResizeExecAsync(execId, rows, cols, sessionCts.Token),
+            sessionCts.Token);
 
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-        }
+        await Task.WhenAny(outputTask, inputTask);
+        await sessionCts.CancelAsync();
 
-        if (webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-        {
-            try
-            {
-                await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "terminal closed", CancellationToken.None);
-            }
-            catch
-            {
-            }
-        }
-    }
-
-    private async Task RunWindowsTerminalSessionAsync(string containerName, WebSocket webSocket, CancellationToken cancellationToken)
-    {
-        using var process = WindowsConPtyProcess.Start(_options.DockerCommand,
-            ["exec", "-it", containerName, "sh", "-lc", "export TERM=xterm-256color; if command -v bash >/dev/null 2>&1; then exec bash -i; else exec sh -i; fi"],
-            120,
-            30);
-
-        using var sendLock = new SemaphoreSlim(1, 1);
-        var outputTask = PumpStreamToWebSocketAsync(process.OutputStream, webSocket, sendLock, cancellationToken);
-        var inputTask = PumpWebSocketToStreamAsync(webSocket, process.InputWriter, process.Resize, cancellationToken);
-
-        await Task.WhenAny(outputTask, inputTask, process.WaitForExitAsync(cancellationToken));
-
-        process.Terminate();
-
-        if (webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-        {
-            try
-            {
-                await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "terminal closed", CancellationToken.None);
-            }
-            catch
-            {
-            }
-        }
+        await CloseWebSocketQuietlyAsync(webSocket, "terminal closed");
     }
 
     public async Task<IReadOnlyList<string>?> GetLogsAsync(string containerName, int tail, CancellationToken cancellationToken)
     {
         var normalizedTail = Math.Clamp(tail, 1, 2000);
-        var result = await ExecuteProcessAsync(["logs", "--tail", normalizedTail.ToString(CultureInfo.InvariantCulture), containerName], cancellationToken, throwOnError: false);
-        if (result.ExitCode != 0)
+        var inspect = await _client.InspectContainerAsync(containerName, cancellationToken);
+        if (inspect == null)
         {
-            if (ContainsNoSuchContainer(result.StdErr))
-            {
-                return null;
-            }
-
-            throw new InvalidOperationException($"Failed to read Docker logs: {result.StdErr}");
+            return null;
         }
 
-        return result.StdOut
-            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-            .ToList();
+        using var response = await _client.GetLogsResponseAsync(containerName, normalizedTail, follow: false, cancellationToken);
+        if (response == null)
+        {
+            return null;
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        return await DockerStreamDemuxer.DemuxLogsToLinesAsync(stream, inspect.Config?.Tty == true, cancellationToken);
     }
 
     public async Task StreamLogsAsync(string containerName, WebSocket webSocket, CancellationToken cancellationToken)
     {
-        using var process = StartInteractiveProcess(["logs", "-f", "--tail", "200", containerName], redirectInput: false);
-        using var sendLock = new SemaphoreSlim(1, 1);
-        var stdoutTask = PumpStreamToWebSocketAsync(process.StandardOutput.BaseStream, webSocket, sendLock, cancellationToken);
-        var stderrTask = PumpStreamToWebSocketAsync(process.StandardError.BaseStream, webSocket, sendLock, cancellationToken);
-        await Task.WhenAny(stdoutTask, stderrTask, process.WaitForExitAsync(cancellationToken));
-
-        try
+        var inspect = await _client.InspectContainerAsync(containerName, cancellationToken);
+        if (inspect == null)
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
+            await CloseWebSocketQuietlyAsync(webSocket, "container not found");
+            return;
         }
 
-        if (webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+        using var response = await _client.GetLogsResponseAsync(containerName, tail: 200, follow: true, cancellationToken);
+        if (response == null)
         {
-            try
-            {
-                await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "logs closed", CancellationToken.None);
-            }
-            catch
-            {
-            }
+            await CloseWebSocketQuietlyAsync(webSocket, "container not found");
+            return;
         }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await DockerStreamDemuxer.PumpLogsToWebSocketAsync(stream, inspect.Config?.Tty == true, webSocket, cancellationToken);
+        await CloseWebSocketQuietlyAsync(webSocket, "logs closed");
     }
 
-    private async Task<ProcessResult> ExecuteProcessAsync(IReadOnlyList<string> arguments, CancellationToken cancellationToken, bool throwOnError)
+    public async Task<IReadOnlyList<SandboxManagedContainer>> ListManagedContainersAsync(CancellationToken cancellationToken)
     {
-        using var process = StartInteractiveProcess(arguments, redirectInput: false);
-
-        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-
-        var stdOut = await stdOutTask;
-        var stdErr = await stdErrTask;
-        if (throwOnError && process.ExitCode != 0)
+        var containers = await _client.ListContainersByLabelAsync(ManagedLabelFilter, cancellationToken);
+        var result = new List<SandboxManagedContainer>(containers.Count);
+        foreach (var item in containers)
         {
-            _logger.LogError("Docker command failed: {Arguments}; stderr={StdErr}", string.Join(' ', arguments), stdErr);
-            throw new InvalidOperationException($"Docker command failed: {stdErr}");
+            var sandboxId = item.Labels != null && item.Labels.TryGetValue(SandboxIdLabelKey, out var id)
+                ? id
+                : string.Empty;
+            var containerName = item.Names?.FirstOrDefault()?.TrimStart('/') ?? item.Id;
+            var mappedState = MapListState(item.State);
+
+            result.Add(new SandboxManagedContainer
+            {
+                SandboxId = sandboxId,
+                ContainerId = item.Id,
+                ContainerName = containerName,
+                State = mappedState,
+                Reason = item.State,
+                Message = item.Status
+            });
         }
 
-        return new ProcessResult(process.ExitCode, stdOut, stdErr);
+        return result;
     }
 
-    private Process StartInteractiveProcess(IReadOnlyList<string> arguments, bool redirectInput = true)
+    public async IAsyncEnumerable<SandboxRuntimeEvent> WatchEventsAsync([EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var startInfo = new ProcessStartInfo
+        await foreach (var dockerEvent in _client.WatchContainerEventsAsync(ManagedLabelFilter, cancellationToken))
         {
-            FileName = _options.DockerCommand,
-            RedirectStandardInput = redirectInput,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
+            var action = dockerEvent.Action ?? string.Empty;
+            var attributes = dockerEvent.Actor?.Attributes;
+            string? sandboxId = null;
+            string? containerName = null;
+            string? exitCode = null;
+            if (attributes != null)
+            {
+                attributes.TryGetValue(SandboxIdLabelKey, out sandboxId);
+                attributes.TryGetValue("name", out containerName);
+                attributes.TryGetValue("exitCode", out exitCode);
+            }
 
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
+            var mapped = MapEventAction(action, exitCode);
+            if (mapped == null)
+            {
+                continue;
+            }
+
+            var timestamp = dockerEvent.Time.HasValue
+                ? DateTimeOffset.FromUnixTimeSeconds(dockerEvent.Time.Value)
+                : DateTimeOffset.UtcNow;
+
+            yield return new SandboxRuntimeEvent
+            {
+                SandboxId = sandboxId,
+                ContainerId = dockerEvent.Id ?? dockerEvent.Actor?.Id,
+                ContainerName = containerName,
+                Action = action,
+                State = mapped.Value.State,
+                Reason = mapped.Value.Reason,
+                Message = mapped.Value.Message,
+                Timestamp = timestamp
+            };
         }
-
-        var process = new Process { StartInfo = startInfo };
-        process.Start();
-        return process;
     }
 
     internal static SandboxNetworkMode ResolveNetworkMode(SandboxNetworkPolicy? policy)
@@ -615,35 +969,182 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
             return SandboxNetworkMode.Internal;
         }
 
-        throw new InvalidOperationException($"Unsupported networkPolicy.defaultAction '{action}'. Supported values: Allow, Deny, Internal.");
+        throw new SandboxValidationException(
+            $"Unsupported networkPolicy.defaultAction '{action}'. Supported values: Allow, Deny, Internal.");
     }
 
-    private async Task<string> EnsureInternalNetworkAsync(CancellationToken cancellationToken)
+    internal List<string> BuildValidatedBinds(List<SandboxVolumeSpec>? volumes)
     {
-        var networkName = _options.InternalNetworkName;
-        var inspect = await ExecuteProcessAsync(["network", "inspect", networkName], cancellationToken, throwOnError: false);
-        if (inspect.ExitCode == 0)
+        var binds = new List<string>();
+        if (volumes == null || volumes.Count == 0)
         {
-            return networkName;
+            return binds;
         }
 
-        var create = await ExecuteProcessAsync(["network", "create", "--internal", networkName], cancellationToken, throwOnError: false);
-        if (create.ExitCode == 0)
+        var allowedRoots = _options.AllowedHostVolumeRoots
+            .Where(static root => !string.IsNullOrWhiteSpace(root))
+            .Select(static root => EnsureTrailingSeparator(Path.GetFullPath(root.Trim())))
+            .ToList();
+
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        foreach (var volume in volumes)
         {
-            return networkName;
+            if (string.IsNullOrWhiteSpace(volume.MountPath) || string.IsNullOrWhiteSpace(volume.Host?.Path))
+            {
+                continue;
+            }
+
+            if (!_options.AllowUnrestrictedHostVolumes && allowedRoots.Count == 0)
+            {
+                throw new SandboxForbiddenException(
+                    "Host volume mounts are disabled. Configure DockerRuntime:AllowedHostVolumeRoots to allow specific host directories.");
+            }
+
+            var hostRoot = Path.GetFullPath(volume.Host.Path.Trim());
+            var resolvedHostPath = hostRoot;
+
+            if (!string.IsNullOrWhiteSpace(volume.SubPath))
+            {
+                var subPath = volume.SubPath.Trim();
+                if (Path.IsPathRooted(subPath))
+                {
+                    throw new SandboxValidationException($"Volume subPath '{volume.SubPath}' must be a relative path.");
+                }
+
+                resolvedHostPath = Path.GetFullPath(Path.Combine(hostRoot, subPath));
+                if (!IsPathWithinRoot(resolvedHostPath, hostRoot, pathComparison))
+                {
+                    throw new SandboxForbiddenException($"Volume subPath '{volume.SubPath}' escapes host volume path.");
+                }
+            }
+
+            if (!_options.AllowUnrestrictedHostVolumes)
+            {
+                var permitted = allowedRoots.Any(root => IsPathWithinRootWithSeparator(resolvedHostPath, root, pathComparison));
+                if (!permitted)
+                {
+                    throw new SandboxForbiddenException(
+                        $"Host volume path '{resolvedHostPath}' is outside DockerRuntime:AllowedHostVolumeRoots.");
+                }
+            }
+
+            var mountPath = NormalizeContainerPath(volume.MountPath);
+            var bind = $"{resolvedHostPath}:{mountPath}";
+            if (volume.ReadOnly == true)
+            {
+                bind += ":ro";
+            }
+
+            binds.Add(bind);
         }
 
-        // Another concurrent creator may have won the race.
-        inspect = await ExecuteProcessAsync(["network", "inspect", networkName], cancellationToken, throwOnError: false);
-        if (inspect.ExitCode == 0)
-        {
-            return networkName;
-        }
-
-        throw new InvalidOperationException($"Failed to create internal Docker network '{networkName}': {create.StdErr}");
+        return binds;
     }
 
-    private static SandboxRuntimeState MapState(DockerStateResponse? state)
+    internal static long? ConvertCpuToNanoCpus(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        value = value.Trim();
+        decimal cores;
+        if (value.EndsWith('m') || value.EndsWith('M'))
+        {
+            if (!decimal.TryParse(value[..^1], CultureInfo.InvariantCulture, out var milli) || milli <= 0)
+            {
+                throw new SandboxValidationException($"Invalid CPU limit '{value}'.");
+            }
+
+            cores = milli / 1000m;
+        }
+        else if (decimal.TryParse(value, CultureInfo.InvariantCulture, out var parsed) && parsed > 0)
+        {
+            cores = parsed;
+        }
+        else
+        {
+            throw new SandboxValidationException($"Invalid CPU limit '{value}'.");
+        }
+
+        return (long)Math.Round(cores * 1_000_000_000m, MidpointRounding.AwayFromZero);
+    }
+
+    internal static long? ConvertMemoryToBytes(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        value = value.Trim();
+        var (numberPart, multiplier) = value switch
+        {
+            _ when value.EndsWith("Ti", StringComparison.OrdinalIgnoreCase) => (value[..^2], 1024L * 1024L * 1024L * 1024L),
+            _ when value.EndsWith("Gi", StringComparison.OrdinalIgnoreCase) => (value[..^2], 1024L * 1024L * 1024L),
+            _ when value.EndsWith("Mi", StringComparison.OrdinalIgnoreCase) => (value[..^2], 1024L * 1024L),
+            _ when value.EndsWith("Ki", StringComparison.OrdinalIgnoreCase) => (value[..^2], 1024L),
+            _ when value.EndsWith('T') || value.EndsWith('t') => (value[..^1], 1024L * 1024L * 1024L * 1024L),
+            _ when value.EndsWith('G') || value.EndsWith('g') => (value[..^1], 1024L * 1024L * 1024L),
+            _ when value.EndsWith('M') || value.EndsWith('m') => (value[..^1], 1024L * 1024L),
+            _ when value.EndsWith('K') || value.EndsWith('k') => (value[..^1], 1024L),
+            _ when value.EndsWith('B') || value.EndsWith('b') => (value[..^1], 1L),
+            _ => (value, 1L)
+        };
+
+        if (!decimal.TryParse(numberPart, CultureInfo.InvariantCulture, out var amount) || amount <= 0)
+        {
+            throw new SandboxValidationException($"Invalid memory limit '{value}'.");
+        }
+
+        return (long)Math.Round(amount * multiplier, MidpointRounding.AwayFromZero);
+    }
+
+    private static int? ExtractPublishedPort(DockerNetworkSettings? networkSettings, int containerPort)
+    {
+        var ports = networkSettings?.Ports;
+        if (ports == null || !ports.TryGetValue($"{containerPort}/tcp", out var bindings) || bindings == null)
+        {
+            return null;
+        }
+
+        foreach (var binding in bindings)
+        {
+            if (int.TryParse(binding.HostPort, NumberStyles.Integer, CultureInfo.InvariantCulture, out var hostPort) && hostPort > 0)
+            {
+                return hostPort;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ExtractContainerIp(DockerNetworkSettings? networkSettings)
+    {
+        if (!string.IsNullOrWhiteSpace(networkSettings?.IpAddress))
+        {
+            return networkSettings.IpAddress;
+        }
+
+        if (networkSettings?.Networks != null)
+        {
+            foreach (var network in networkSettings.Networks.Values)
+            {
+                if (!string.IsNullOrWhiteSpace(network.IpAddress))
+                {
+                    return network.IpAddress;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static SandboxRuntimeState MapState(DockerContainerState? state)
     {
         var status = state?.Status?.ToLowerInvariant();
         var mappedState = status switch
@@ -659,98 +1160,155 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
         };
 
         var message = state?.Error;
-        if (string.IsNullOrWhiteSpace(message) && string.Equals(status, "exited", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(message))
         {
-            message = $"Container exited with code {state?.ExitCode}";
+            if (state?.OomKilled == true)
+            {
+                message = "Container was killed due to out-of-memory (OOM).";
+            }
+            else if (string.Equals(status, "exited", StringComparison.OrdinalIgnoreCase))
+            {
+                message = $"Container exited with code {state?.ExitCode}";
+            }
         }
 
         return new SandboxRuntimeState
         {
             State = mappedState,
-            Reason = status,
+            Reason = state?.OomKilled == true ? "oom" : status,
             Message = message
         };
     }
 
-    private static string? ConvertCpu(string? value)
+    private static string MapListState(string? state)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        return state?.ToLowerInvariant() switch
         {
-            return null;
-        }
-
-        value = value.Trim();
-        if (value.EndsWith("m", StringComparison.OrdinalIgnoreCase)
-            && decimal.TryParse(value[..^1], CultureInfo.InvariantCulture, out var milli))
-        {
-            return (milli / 1000m).ToString("0.###", CultureInfo.InvariantCulture);
-        }
-
-        if (decimal.TryParse(value, CultureInfo.InvariantCulture, out var cpu))
-        {
-            return cpu.ToString("0.###", CultureInfo.InvariantCulture);
-        }
-
-        return null;
-    }
-
-    private static string? ConvertMemory(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return null;
-        }
-
-        value = value.Trim();
-        if (value.EndsWith("Gi", StringComparison.OrdinalIgnoreCase))
-        {
-            return value[..^2] + "g";
-        }
-
-        if (value.EndsWith("Mi", StringComparison.OrdinalIgnoreCase))
-        {
-            return value[..^2] + "m";
-        }
-
-        if (value.EndsWith("G", StringComparison.OrdinalIgnoreCase) || value.EndsWith("M", StringComparison.OrdinalIgnoreCase))
-        {
-            return value.ToLowerInvariant();
-        }
-
-        return value;
-    }
-
-    private static decimal? ParsePercent(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return null;
-        }
-
-        value = value.Trim().TrimEnd('%');
-        return decimal.TryParse(value, CultureInfo.InvariantCulture, out var result) ? result : null;
-    }
-
-    private static (string? Usage, string? Limit) ParseMemoryUsage(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return (null, null);
-        }
-
-        var parts = value.Split(" / ", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length switch
-        {
-            >= 2 => (parts[0], parts[1]),
-            1 => (parts[0], null),
-            _ => (null, null)
+            "created" => SandboxStateNames.Creating,
+            "running" => SandboxStateNames.Running,
+            "paused" => SandboxStateNames.Paused,
+            "restarting" => SandboxStateNames.Resuming,
+            "removing" => SandboxStateNames.Deleting,
+            "exited" => SandboxStateNames.Error,
+            "dead" => SandboxStateNames.Error,
+            _ => SandboxStateNames.Error
         };
     }
 
-    private static async Task PumpStreamToWebSocketAsync(Stream stream, WebSocket webSocket, SemaphoreSlim sendLock, CancellationToken cancellationToken)
+    private static (string State, string Reason, string? Message)? MapEventAction(string action, string? exitCode)
+    {
+        return action.ToLowerInvariant() switch
+        {
+            "create" => (SandboxStateNames.Creating, "created", null),
+            "start" => (SandboxStateNames.Running, "running", null),
+            "unpause" => (SandboxStateNames.Running, "running", null),
+            "pause" => (SandboxStateNames.Paused, "paused", null),
+            "restart" => (SandboxStateNames.Running, "running", null),
+            "oom" => (SandboxStateNames.Error, "oom", "Container was killed due to out-of-memory (OOM)."),
+            "die" => (SandboxStateNames.Error, "exited", string.IsNullOrWhiteSpace(exitCode) ? "Container exited." : $"Container exited with code {exitCode}"),
+            "destroy" => (SandboxStateNames.Deleted, "deleted", "Container removed"),
+            _ => null
+        };
+    }
+
+    private static decimal? ComputeCpuPercent(DockerStatsApiResponse stats)
+    {
+        var currentTotal = stats.CpuStats?.CpuUsage?.TotalUsage;
+        var previousTotal = stats.PreCpuStats?.CpuUsage?.TotalUsage;
+        var currentSystem = stats.CpuStats?.SystemCpuUsage;
+        var previousSystem = stats.PreCpuStats?.SystemCpuUsage;
+
+        if (!currentTotal.HasValue || !previousTotal.HasValue || !currentSystem.HasValue || !previousSystem.HasValue)
+        {
+            return null;
+        }
+
+        if (currentTotal.Value < previousTotal.Value || currentSystem.Value <= previousSystem.Value)
+        {
+            return 0m;
+        }
+
+        var cpuDelta = currentTotal.Value - previousTotal.Value;
+        var systemDelta = currentSystem.Value - previousSystem.Value;
+        var onlineCpus = stats.CpuStats?.OnlineCpus
+            ?? (uint?)stats.CpuStats?.CpuUsage?.PerCpuUsage?.Count
+            ?? 1u;
+
+        var percent = (decimal)cpuDelta / systemDelta * Math.Max(1u, onlineCpus) * 100m;
+        return Math.Round(percent, 2);
+    }
+
+    private static (ulong? Usage, ulong? Limit, decimal? Percent) ComputeMemoryStats(DockerStatsApiResponse stats)
+    {
+        var mem = stats.MemoryStats;
+        if (mem?.Usage == null)
+        {
+            return (null, null, null);
+        }
+
+        var rawUsage = mem.Usage.Value;
+        ulong cache = 0;
+        if (mem.Stats != null)
+        {
+            if (mem.Stats.TryGetValue("inactive_file", out var inactiveFile))
+            {
+                cache = inactiveFile;
+            }
+            else if (mem.Stats.TryGetValue("cache", out var legacyCache))
+            {
+                cache = legacyCache;
+            }
+        }
+
+        var effectiveUsage = rawUsage > cache ? rawUsage - cache : rawUsage;
+        var limit = mem.Limit is > 0 ? mem.Limit : null;
+        decimal? percent = limit.HasValue && limit.Value > 0
+            ? Math.Round((decimal)effectiveUsage / limit.Value * 100m, 2)
+            : null;
+
+        return (effectiveUsage, limit, percent);
+    }
+
+    private static string FormatBytes(ulong bytes)
+    {
+        const double kib = 1024d;
+        const double mib = kib * 1024d;
+        const double gib = mib * 1024d;
+
+        if (bytes >= gib)
+        {
+            return $"{bytes / gib:0.##}GiB";
+        }
+
+        if (bytes >= mib)
+        {
+            return $"{bytes / mib:0.##}MiB";
+        }
+
+        if (bytes >= kib)
+        {
+            return $"{bytes / kib:0.##}KiB";
+        }
+
+        return $"{bytes}B";
+    }
+
+    private async Task TryResizeExecAsync(string execId, int rows, int cols, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _client.ResizeExecAsync(execId, rows, cols, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Failed to resize exec {ExecId} to {Cols}x{Rows}.", execId, cols, rows);
+        }
+    }
+
+    private static async Task PumpRawStreamToWebSocketAsync(Stream stream, WebSocket webSocket, CancellationToken cancellationToken)
     {
         var buffer = new byte[4096];
-        while (!cancellationToken.IsCancellationRequested && (webSocket.State == WebSocketState.Open || webSocket.State == WebSocketState.CloseReceived))
+        while (!cancellationToken.IsCancellationRequested && webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
             var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
             if (read <= 0)
@@ -758,19 +1316,15 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
                 break;
             }
 
-            await sendLock.WaitAsync(cancellationToken);
-            try
-            {
-                await webSocket.SendAsync(buffer.AsMemory(0, read), WebSocketMessageType.Text, true, cancellationToken);
-            }
-            finally
-            {
-                sendLock.Release();
-            }
+            await webSocket.SendAsync(buffer.AsMemory(0, read), WebSocketMessageType.Text, true, cancellationToken);
         }
     }
 
-    private static async Task PumpWebSocketToStreamAsync(WebSocket webSocket, StreamWriter writer, Action<int, int>? resizeCallback, CancellationToken cancellationToken)
+    private static async Task PumpWebSocketToPtyStreamAsync(
+        WebSocket webSocket,
+        Stream ptyStream,
+        Func<int, int, Task> resizeCallback,
+        CancellationToken cancellationToken)
     {
         var buffer = new byte[4096];
         while (!cancellationToken.IsCancellationRequested && webSocket.State == WebSocketState.Open)
@@ -791,17 +1345,22 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
             while (!endOfMessage);
 
             var text = Encoding.UTF8.GetString(messageBuffer.GetBuffer(), 0, (int)messageBuffer.Length);
-            if (await TryHandleTerminalClientMessageAsync(text, writer, resizeCallback, cancellationToken))
+            if (await TryHandleTerminalClientMessageAsync(text, ptyStream, resizeCallback, cancellationToken))
             {
                 continue;
             }
 
-            await writer.WriteAsync(text);
-            await writer.FlushAsync(cancellationToken);
+            var bytes = Encoding.UTF8.GetBytes(text);
+            await ptyStream.WriteAsync(bytes, cancellationToken);
+            await ptyStream.FlushAsync(cancellationToken);
         }
     }
 
-    private static async Task<bool> TryHandleTerminalClientMessageAsync(string payload, StreamWriter writer, Action<int, int>? resizeCallback, CancellationToken cancellationToken)
+    private static async Task<bool> TryHandleTerminalClientMessageAsync(
+        string payload,
+        Stream ptyStream,
+        Func<int, int, Task> resizeCallback,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(payload) || payload[0] != '{')
         {
@@ -827,8 +1386,9 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
         {
             if (!string.IsNullOrEmpty(message.Data))
             {
-                await writer.WriteAsync(message.Data);
-                await writer.FlushAsync(cancellationToken);
+                var bytes = Encoding.UTF8.GetBytes(message.Data);
+                await ptyStream.WriteAsync(bytes, cancellationToken);
+                await ptyStream.FlushAsync(cancellationToken);
             }
 
             return true;
@@ -838,7 +1398,7 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
         {
             if (message.Cols is > 0 && message.Rows is > 0)
             {
-                resizeCallback?.Invoke(message.Cols.Value, message.Rows.Value);
+                await resizeCallback(message.Cols.Value, message.Rows.Value);
             }
 
             return true;
@@ -847,28 +1407,55 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
         return false;
     }
 
-    private sealed class TerminalClientMessage
+    private static async Task CloseWebSocketQuietlyAsync(WebSocket webSocket, string reason)
     {
-        public string? Type { get; set; }
-        public string? Data { get; set; }
-        public int? Cols { get; set; }
-        public int? Rows { get; set; }
+        if (webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+        {
+            try
+            {
+                await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, reason, CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
     }
 
-    private static bool ContainsNoSuchContainer(string message)
+    private static async Task CopyWithLimitAsync(Stream source, Stream destination, long maxBytes, CancellationToken cancellationToken)
     {
-        return message.Contains("No such container", StringComparison.OrdinalIgnoreCase)
-               || message.Contains("No such object", StringComparison.OrdinalIgnoreCase);
+        var buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            total += read;
+            if (maxBytes > 0 && total > maxBytes)
+            {
+                throw new SandboxValidationException($"File exceeds maximum allowed size of {maxBytes} bytes.");
+            }
+
+            await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+        }
     }
 
-    private static bool ContainsAlreadyPaused(string message)
+    private static bool IsPathWithinRoot(string candidatePath, string rootPath, StringComparison comparison)
     {
-        return message.Contains("is already paused", StringComparison.OrdinalIgnoreCase);
+        var normalizedRoot = EnsureTrailingSeparator(rootPath);
+        return IsPathWithinRootWithSeparator(candidatePath, normalizedRoot, comparison);
     }
 
-    private static bool ContainsNotPaused(string message)
+    private static bool IsPathWithinRootWithSeparator(string candidatePath, string rootWithTrailingSep, StringComparison comparison)
     {
-        return message.Contains("is not paused", StringComparison.OrdinalIgnoreCase);
+        var trimmedRoot = rootWithTrailingSep.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return string.Equals(candidatePath, trimmedRoot, comparison)
+               || candidatePath.StartsWith(rootWithTrailingSep, comparison);
+    }
+
+    private static string EnsureTrailingSeparator(string path)
+    {
+        return path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar)
+            ? path
+            : path + Path.DirectorySeparatorChar;
     }
 
     private static bool ContainsNoSuchPath(string message)
@@ -890,15 +1477,18 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
         return normalized.Length > 1 ? normalized.TrimEnd('/') : normalized;
     }
 
+    private static string GetParentContainerDirectory(string normalizedPath)
+    {
+        var index = normalizedPath.LastIndexOf('/');
+        return index <= 0 ? "/" : normalizedPath[..index];
+    }
+
     private static string CombineContainerPath(string parent, string child)
     {
         var normalizedParent = NormalizeContainerPath(parent);
-        if (normalizedParent == "/")
-        {
-            return "/" + child.TrimStart('/');
-        }
-
-        return normalizedParent + "/" + child.TrimStart('/');
+        return normalizedParent == "/"
+            ? "/" + child.TrimStart('/')
+            : normalizedParent + "/" + child.TrimStart('/');
     }
 
     private static string EscapeShellArgument(string value)
@@ -906,17 +1496,19 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime
         return $"'{value.Replace("'", "'\\''")}'";
     }
 
-    private static void TryDeleteDirectory(string path)
+    public void Dispose()
     {
-        try
+        if (_ownsClient)
         {
-            if (Directory.Exists(path))
-            {
-                Directory.Delete(path, recursive: true);
-            }
+            _client.Dispose();
         }
-        catch
-        {
-        }
+    }
+
+    private sealed class TerminalClientMessage
+    {
+        public string? Type { get; set; }
+        public string? Data { get; set; }
+        public int? Cols { get; set; }
+        public int? Rows { get; set; }
     }
 }
