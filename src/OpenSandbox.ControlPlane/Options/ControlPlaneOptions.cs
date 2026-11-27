@@ -1,0 +1,87 @@
+namespace OpenSandbox.ControlPlane.Options;
+
+public sealed class ControlPlaneOptions
+{
+    public const string SectionName = "ControlPlane";
+
+    /// <summary>
+    /// Database provider: "Sqlite" (default) or "PostgreSQL".
+    /// </summary>
+    public string DatabaseProvider { get; set; } = "Sqlite";
+
+    /// <summary>
+    /// Connection string used when DatabaseProvider is PostgreSQL (or optional override for Sqlite).
+    /// </summary>
+    public string? ConnectionString { get; set; }
+
+    /// <summary>
+    /// SQLite database file path (relative to ContentRoot or absolute) when DatabaseProvider is Sqlite.
+    /// </summary>
+    public string DatabasePath { get; set; } = "data/controlplane.db";
+
+    /// <summary>
+    /// Bootstrap platform admin API key seeded on first startup if no PlatformAdmin key exists.
+    /// When empty, a random key is generated and logged once on startup.
+    /// </summary>
+    public string? BootstrapAdminApiKey { get; set; }
+
+    /// <summary>
+    /// Interval in seconds for background node health checks and telemetry sync.
+    /// </summary>
+    public int NodeHealthCheckIntervalSeconds { get; set; } = 15;
+
+    /// <summary>
+    /// Enable background node health polling service.
+    /// </summary>
+    public bool EnableNodeHealthPolling { get; set; } = true;
+
+    /// <summary>
+    /// Interval in seconds for checking expired instances and idle auto-pause candidates.
+    /// </summary>
+    public int LifecycleSweepIntervalSeconds { get; set; } = 30;
+    public bool EnableLifecycleSweep { get; set; } = true;
+    public int WarmPoolReconcileIntervalSeconds { get; set; } = 20;
+    public bool EnableWarmPoolReconcile { get; set; } = true;
+
+    /// <summary>
+    /// Scheduling strategy: "LeastAllocated" (default) or "BinPacking".
+    /// </summary>
+    public string SchedulingStrategy { get; set; } = "LeastAllocated";
+
+    public PreviewGatewayOptions Preview { get; set; } = new();
+    public OidcAuthOptions Oidc { get; set; } = new();
+}
+
+public sealed class PreviewGatewayOptions
+{
+    public string? BaseDomain { get; set; }
+    public string? Scheme { get; set; }
+    public int SignedUrlLifetimeMinutes { get; set; } = 30;
+    public string? SigningSecret { get; set; }
+    public int ActivityTimeoutMinutes { get; set; } = 10;
+
+    /// <summary>
+    /// When true, incoming preview requests to an idle-paused instance automatically resume it before forwarding.
+    /// </summary>
+    public bool AutoWakePausedInstances { get; set; } = true;
+}
+
+public sealed class OidcAuthOptions
+{
+    public bool Enabled { get; set; }
+    public string? Authority { get; set; }
+    public string? Audience { get; set; }
+    public bool RequireHttpsMetadata { get; set; } = true;
+
+    /// <summary>
+    /// Optional HS256 symmetric signing key for internal JWT issuers (when Authority discovery is not used).
+    /// </summary>
+    public string? SymmetricSigningKey { get; set; }
+
+    public string? ValidIssuer { get; set; }
+    public string TenantClaimType { get; set; } = "tenant";
+    public string RoleClaimType { get; set; } = "role";
+    public string ActorClaimType { get; set; } = "preferred_username";
+    public string DefaultTenantSlug { get; set; } = "default";
+    public string DefaultRole { get; set; } = "Developer";
+}

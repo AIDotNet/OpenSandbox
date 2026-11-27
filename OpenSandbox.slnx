@@ -1,10 +1,6 @@
 <Solution>
-  <Folder Name="/OpenClaw/">
-    <Project Path="OpenClaw/OpenSandbox.OpenClaw/OpenSandbox.OpenClaw.csproj" />
-  </Folder>
   <Folder Name="/samples/" />
   <Folder Name="/samples/dotnet/">
-    <Project Path="samples/dotnet/OpenClaw.Sample/OpenClaw.Sample.csproj" />
     <Project Path="samples/dotnet/OpenSandbox.Sample/OpenSandbox.Sample.csproj" />
   </Folder>
   <Folder Name="/sdks/" />
@@ -14,11 +10,14 @@
   <Folder Name="/src/">
     <Project Path="src/OpenSandbox.Abstractions/OpenSandbox.Abstractions.csproj" />
     <Project Path="src/OpenSandbox.Contracts/OpenSandbox.Contracts.csproj" />
+    <Project Path="src/OpenSandbox.ControlPlane/OpenSandbox.ControlPlane.csproj" />
     <Project Path="src/OpenSandbox.Runtime.Docker/OpenSandbox.Runtime.Docker.csproj" />
     <Project Path="src/OpenSandbox.Server/OpenSandbox.Server.csproj" />
     <Project Path="src/OpenSandbox.Store.FileSystem/OpenSandbox.Store.FileSystem.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/OpenSandbox.ControlPlane.Tests/OpenSandbox.ControlPlane.Tests.csproj" />
     <Project Path="tests/OpenSandbox.Sdk.Tests/OpenSandbox.Sdk.Tests.csproj" />
+    <Project Path="tests/OpenSandbox.Server.Tests/OpenSandbox.Server.Tests.csproj" />
   </Folder>
 </Solution>
