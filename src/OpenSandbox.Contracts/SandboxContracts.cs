@@ -29,9 +29,17 @@ public sealed class VolumeSpec
     public HostVolume? Host { get; set; }
 }
 
+public sealed class NetworkRule
+{
+    public string Action { get; set; } = "Allow";
+    public string Target { get; set; } = string.Empty;
+}
+
 public sealed class NetworkPolicy
 {
     public string? DefaultAction { get; set; }
+    public List<NetworkRule>? EgressRules { get; set; }
+    public bool? BlockCloudMetadata { get; set; }
 }
 
 public sealed class CreateSandboxRequest
@@ -106,4 +114,19 @@ public sealed class RenewSandboxExpirationResponse
 {
     public DateTimeOffset? ExpiresAt { get; set; }
     public bool NeverExpires { get; set; }
+}
+
+public sealed class CreateSandboxSnapshotRequest
+{
+    public string Repository { get; set; } = string.Empty;
+    public string? Tag { get; set; }
+    public string? Comment { get; set; }
+    public bool PauseContainer { get; set; } = true;
+}
+
+public sealed class CreateSandboxSnapshotResponse
+{
+    public string ImageId { get; set; } = string.Empty;
+    public string ImageUri { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; set; }
 }

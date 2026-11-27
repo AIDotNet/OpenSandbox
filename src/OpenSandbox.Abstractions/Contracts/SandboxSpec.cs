@@ -25,15 +25,38 @@ public sealed class SandboxVolumeSpec
     public SandboxHostVolume? Host { get; set; }
 }
 
+public sealed class SandboxNetworkRule
+{
+    /// <summary>
+    /// "Allow" or "Deny" (case-insensitive).
+    /// </summary>
+    public string Action { get; set; } = "Allow";
+
+    /// <summary>
+    /// Domain, wildcard domain (e.g. "*.github.com"), IP, or CIDR (e.g. "169.254.169.254/32").
+    /// </summary>
+    public string Target { get; set; } = string.Empty;
+}
+
 public sealed class SandboxNetworkPolicy
 {
     /// <summary>
     /// Allowed values (case-insensitive):
     /// - "Allow":    default Docker bridge network, outbound access allowed (previous behavior)
     /// - "Deny":     run with --network none, no networking at all
-    /// - "Internal": attach to an internal Docker network, no outbound access but container-to-container allowed
+    /// - "Internal": attach to an internal Docker network, no outbound access
     /// </summary>
     public string DefaultAction { get; set; } = "Allow";
+
+    /// <summary>
+    /// Optional ordered list of egress allow/deny rules evaluated by egress proxy / policy engines.
+    /// </summary>
+    public List<SandboxNetworkRule>? EgressRules { get; set; }
+
+    /// <summary>
+    /// When true, blocks cloud instance metadata endpoints (e.g. 169.254.169.254, metadata.google.internal).
+    /// </summary>
+    public bool? BlockCloudMetadata { get; set; }
 }
 
 public enum SandboxNetworkMode

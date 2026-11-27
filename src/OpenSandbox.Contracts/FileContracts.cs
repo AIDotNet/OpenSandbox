@@ -44,3 +44,24 @@ public sealed class CopyPathRequest
     public string SourcePath { get; set; } = string.Empty;
     public string DestinationPath { get; set; } = string.Empty;
 }
+
+public sealed class SearchFilesRequest
+{
+    public string RootPath { get; set; } = "/";
+    public string? NamePattern { get; set; }
+    public string? ContentPattern { get; set; }
+    public int MaxResults { get; set; } = 100;
+}
+
+public sealed class FileSearchMatchResponse
+{
+    public string Path { get; set; } = string.Empty;
+    public int? LineNumber { get; set; }
+    public string? LineText { get; set; }
+}
+
+public sealed class SearchFilesResponse
+{
+    public string RootPath { get; set; } = "/";
+    public List<FileSearchMatchResponse> Matches { get; set; } = new();
+}

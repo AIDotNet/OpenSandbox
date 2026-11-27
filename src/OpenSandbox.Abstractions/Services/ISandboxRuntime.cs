@@ -10,11 +10,17 @@ public interface ISandboxRuntime
     Task PauseAsync(string containerName, CancellationToken cancellationToken);
     Task ResumeAsync(string containerName, CancellationToken cancellationToken);
     Task RestartAsync(string containerName, CancellationToken cancellationToken);
+    Task<SandboxSnapshotResult?> SnapshotAsync(string containerName, SandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task<SandboxRuntimeState?> InspectAsync(string containerName, CancellationToken cancellationToken);
     Task<int?> GetPublishedPortAsync(string containerName, int containerPort, CancellationToken cancellationToken);
+    Task<SandboxProxyTarget?> ResolveProxyTargetAsync(string containerName, int containerPort, string fallbackHost, CancellationToken cancellationToken);
     Task<SandboxRuntimeUsage?> GetUsageAsync(string containerName, CancellationToken cancellationToken);
-    Task<SandboxCommandResult?> ExecuteAsync(string containerName, string command, CancellationToken cancellationToken);
+    Task<SandboxCommandResult?> ExecuteAsync(string containerName, SandboxCommandRequest request, CancellationToken cancellationToken);
+    Task<SandboxCommandResult?> ExecuteAsync(string containerName, string command, CancellationToken cancellationToken)
+        => ExecuteAsync(containerName, new SandboxCommandRequest { Command = command }, cancellationToken);
+    IAsyncEnumerable<SandboxCommandStreamEvent> ExecuteStreamAsync(string containerName, SandboxCommandRequest request, CancellationToken cancellationToken);
     Task<IReadOnlyCollection<SandboxFileEntry>> ListFilesAsync(string containerName, string path, CancellationToken cancellationToken);
+    Task<IReadOnlyList<SandboxFileSearchMatch>> SearchFilesAsync(string containerName, SandboxFileSearchRequest request, CancellationToken cancellationToken);
     Task<SandboxFileReadResult?> ReadFileAsync(string containerName, string path, CancellationToken cancellationToken);
     Task WriteFileAsync(string containerName, string path, byte[] content, CancellationToken cancellationToken);
     Task CreateDirectoryAsync(string containerName, string path, CancellationToken cancellationToken);
@@ -24,4 +30,6 @@ public interface ISandboxRuntime
     Task RunTerminalSessionAsync(string containerName, WebSocket webSocket, CancellationToken cancellationToken);
     Task<IReadOnlyList<string>?> GetLogsAsync(string containerName, int tail, CancellationToken cancellationToken);
     Task StreamLogsAsync(string containerName, WebSocket webSocket, CancellationToken cancellationToken);
+    Task<IReadOnlyList<SandboxManagedContainer>> ListManagedContainersAsync(CancellationToken cancellationToken);
+    IAsyncEnumerable<SandboxRuntimeEvent> WatchEventsAsync(CancellationToken cancellationToken);
 }

@@ -15,3 +15,18 @@ public sealed class SandboxFileReadResult
     public string FileName { get; set; } = string.Empty;
     public byte[] Content { get; set; } = [];
 }
+
+public sealed class SandboxFileSearchRequest
+{
+    public string RootPath { get; set; } = "/";
+    public string? NamePattern { get; set; }
+    public string? ContentPattern { get; set; }
+    public int MaxResults { get; set; } = 100;
+}
+
+public sealed class SandboxFileSearchMatch
+{
+    public string Path { get; set; } = string.Empty;
+    public int? LineNumber { get; set; }
+    public string? LineText { get; set; }
+}
