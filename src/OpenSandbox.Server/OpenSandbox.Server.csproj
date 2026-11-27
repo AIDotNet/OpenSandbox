@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <DockerDefaultTargetOS>Linux</DockerDefaultTargetOS>
   </PropertyGroup>
 
@@ -9,6 +9,10 @@
     <ProjectReference Include="..\OpenSandbox.Contracts\OpenSandbox.Contracts.csproj" />
     <ProjectReference Include="..\OpenSandbox.Runtime.Docker\OpenSandbox.Runtime.Docker.csproj" />
     <ProjectReference Include="..\OpenSandbox.Store.FileSystem\OpenSandbox.Store.FileSystem.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenSandbox.Server.Tests" />
   </ItemGroup>
 
   <ItemGroup>

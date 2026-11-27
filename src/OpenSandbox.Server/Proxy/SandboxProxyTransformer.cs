@@ -3,7 +3,7 @@ using Yarp.ReverseProxy.Forwarder;
 
 namespace OpenSandbox.Server.Proxy;
 
-internal sealed class SandboxProxyTransformer(string sandboxId, int port) : HttpTransformer
+internal sealed class SandboxProxyTransformer(string sandboxId, int port, bool rewritePathPrefix = true) : HttpTransformer
 {
     public override async ValueTask TransformRequestAsync(HttpContext httpContext, HttpRequestMessage proxyRequest, string destinationPrefix, CancellationToken cancellationToken)
     {
@@ -12,11 +12,11 @@ internal sealed class SandboxProxyTransformer(string sandboxId, int port) : Http
         proxyRequest.Headers.Remove("OPEN_SANDBOX_API_KEY");
     }
 
-    public override ValueTask<bool> TransformResponseAsync(HttpContext httpContext, HttpResponseMessage? proxyResponse, CancellationToken cancellationToken)
+    public override async ValueTask<bool> TransformResponseAsync(HttpContext httpContext, HttpResponseMessage? proxyResponse, CancellationToken cancellationToken)
     {
         if (proxyResponse == null)
         {
-            return ValueTask.FromResult(true);
+            return true;
         }
 
         if (proxyResponse.StatusCode == HttpStatusCode.Unauthorized)
@@ -24,7 +24,7 @@ internal sealed class SandboxProxyTransformer(string sandboxId, int port) : Http
             httpContext.Response.Headers["Cache-Control"] = "no-store";
         }
 
-        if (proxyResponse.Headers.Location != null)
+        if (rewritePathPrefix && proxyResponse.Headers.Location != null)
         {
             var location = proxyResponse.Headers.Location;
             var rewrittenPath = location.IsAbsoluteUri ? location.PathAndQuery : location.OriginalString;
@@ -42,7 +42,7 @@ internal sealed class SandboxProxyTransformer(string sandboxId, int port) : Http
                 {
                     normalizedPath = normalizedPath[2..];
                 }
-                else if (normalizedPath.StartsWith("/", StringComparison.Ordinal))
+                else if (normalizedPath.StartsWith('/'))
                 {
                     normalizedPath = normalizedPath[1..];
                 }
@@ -54,7 +54,6 @@ internal sealed class SandboxProxyTransformer(string sandboxId, int port) : Http
             }
         }
 
-        base.TransformResponseAsync(httpContext, proxyResponse, cancellationToken);
-        return ValueTask.FromResult(true);
+        return await base.TransformResponseAsync(httpContext, proxyResponse, cancellationToken);
     }
 }

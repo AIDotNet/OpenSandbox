@@ -1,3 +1,5 @@
+using System.Text.Json;
+using OpenSandbox.Abstractions.Services;
 using OpenSandbox.Contracts;
 using OpenSandbox.Server.Services;
 
@@ -5,6 +7,7 @@ namespace OpenSandbox.Server.Endpoints;
 
 public static class SandboxEndpoints
 {
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     public static RouteGroupBuilder MapSandboxEndpoints(this RouteGroupBuilder v1)
     {
         v1.MapGet("/ping", () => Results.Ok(new PingResponse()));
@@ -46,8 +49,41 @@ public static class SandboxEndpoints
 
         v1.MapPost("/sandboxes/{id}/exec", async (string id, ExecuteCommandRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
         {
-            var result = await sandboxService.ExecuteCommandAsync(id, request.Command, cancellationToken);
+            var result = await sandboxService.ExecuteCommandAsync(id, request, cancellationToken);
             return result == null ? Results.NotFound() : Results.Ok(result);
+        });
+
+        v1.MapPost("/sandboxes/{id}/exec/stream", async (
+            string id,
+            ExecuteCommandRequest request,
+            HttpContext httpContext,
+            OpenSandboxService sandboxService,
+            ISandboxRuntime runtime,
+            CancellationToken cancellationToken) =>
+        {
+            var prepared = await sandboxService.PrepareCommandStreamAsync(id, request, cancellationToken);
+            if (prepared == null)
+            {
+                httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            httpContext.Response.StatusCode = StatusCodes.Status200OK;
+            httpContext.Response.ContentType = "text/event-stream";
+            httpContext.Response.Headers.CacheControl = "no-cache";
+            httpContext.Response.Headers["X-Accel-Buffering"] = "no";
+
+            await foreach (var evt in runtime.ExecuteStreamAsync(prepared.Value.ContainerName, prepared.Value.RuntimeRequest, cancellationToken))
+            {
+                var payload = JsonSerializer.Serialize(new ExecuteCommandStreamEvent
+                {
+                    Type = evt.Type,
+                    Data = evt.Data,
+                    ExitCode = evt.ExitCode
+                }, JsonOptions);
+                await httpContext.Response.WriteAsync($"event: {evt.Type}\ndata: {payload}\n\n", cancellationToken);
+                await httpContext.Response.Body.FlushAsync(cancellationToken);
+            }
         });
 
         v1.MapDelete("/sandboxes/{id}", async (string id, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
@@ -62,6 +98,8 @@ public static class SandboxEndpoints
         v1.MapPost("/sandboxes/{id}:resume", ResumeAsync);
         v1.MapPost("/sandboxes/{id}/restart", RestartAsync);
         v1.MapPost("/sandboxes/{id}:restart", RestartAsync);
+        v1.MapPost("/sandboxes/{id}/snapshot", SnapshotAsync);
+        v1.MapPost("/sandboxes/{id}:snapshot", SnapshotAsync);
         v1.MapPost("/sandboxes/{id}/renew", RenewAsync);
         v1.MapPost("/sandboxes/{id}:renew", RenewAsync);
         v1.MapPost("/sandboxes/{id}/renew-expiration", RenewAsync);
@@ -89,6 +127,12 @@ public static class SandboxEndpoints
     private static async Task<IResult> RestartAsync(string id, OpenSandboxService sandboxService, CancellationToken cancellationToken)
     {
         var result = await sandboxService.RestartAsync(id, cancellationToken);
+        return result == null ? Results.NotFound() : Results.Ok(result);
+    }
+
+    private static async Task<IResult> SnapshotAsync(string id, CreateSandboxSnapshotRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken)
+    {
+        var result = await sandboxService.CreateSnapshotAsync(id, request, cancellationToken);
         return result == null ? Results.NotFound() : Results.Ok(result);
     }
 

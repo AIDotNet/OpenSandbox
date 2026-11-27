@@ -16,12 +16,102 @@ public sealed class OpenSandboxService(
     SignedProxyUrlService signedProxyUrlService)
 {
     private readonly OpenSandboxServerOptions _options = options.Value;
+    private volatile bool _eventSyncActive;
+
+    public bool IsEventSyncActive => _eventSyncActive;
+
+    public void MarkEventSyncActive(bool active) => _eventSyncActive = active;
+
+    public async Task ReconcileFromRuntimeAsync(CancellationToken cancellationToken)
+    {
+        var containers = await runtime.ListManagedContainersAsync(cancellationToken);
+        var bySandboxId = containers
+            .Where(static c => !string.IsNullOrWhiteSpace(c.SandboxId))
+            .GroupBy(static c => c.SandboxId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var records = await store.ListAsync(cancellationToken);
+        var knownSandboxIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var record in records)
+        {
+            knownSandboxIds.Add(record.Id);
+            if (bySandboxId.TryGetValue(record.Id, out var container))
+            {
+                if (ApplyStateChange(record, container.ContainerId, container.State, container.Reason, container.Message))
+                {
+                    await store.UpsertAsync(record, cancellationToken);
+                }
+            }
+            else if (ApplyStateChange(record, record.ContainerId, SandboxStateNames.Deleted, SandboxStateNames.Deleted, "Container not found"))
+            {
+                await store.UpsertAsync(record, cancellationToken);
+            }
+        }
+
+        foreach (var container in containers)
+        {
+            if (string.IsNullOrWhiteSpace(container.SandboxId) || !knownSandboxIds.Contains(container.SandboxId))
+            {
+                logger.LogWarning(
+                    "Detected orphaned managed container {ContainerName} ({ContainerId}) for sandbox '{SandboxId}' not present in store.",
+                    container.ContainerName,
+                    container.ContainerId,
+                    container.SandboxId);
+            }
+        }
+    }
+
+    public async Task ApplyRuntimeEventAsync(SandboxRuntimeEvent runtimeEvent, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(runtimeEvent.State))
+        {
+            return;
+        }
+
+        SandboxRecord? record = null;
+        if (!string.IsNullOrWhiteSpace(runtimeEvent.SandboxId))
+        {
+            record = await store.GetAsync(runtimeEvent.SandboxId, cancellationToken);
+        }
+
+        if (record == null && !string.IsNullOrWhiteSpace(runtimeEvent.ContainerName))
+        {
+            var records = await store.ListAsync(cancellationToken);
+            record = records.FirstOrDefault(r =>
+                string.Equals(r.ContainerName, runtimeEvent.ContainerName, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(runtimeEvent.ContainerId)
+                    && string.Equals(r.ContainerId, runtimeEvent.ContainerId, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        if (record == null)
+        {
+            return;
+        }
+
+        var updated = ApplyStateChange(
+            record,
+            runtimeEvent.ContainerId ?? record.ContainerId,
+            runtimeEvent.State,
+            runtimeEvent.Reason,
+            runtimeEvent.Message);
+
+        if (updated)
+        {
+            await store.UpsertAsync(record, cancellationToken);
+            logger.LogDebug(
+                "Updated sandbox {SandboxId} state via runtime event '{Action}' -> {State}.",
+                record.Id,
+                runtimeEvent.Action,
+                record.LastKnownState);
+        }
+    }
 
     public async Task<CreateSandboxResponse> CreateAsync(CreateSandboxRequest request, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Image?.Uri))
         {
-            throw new InvalidOperationException("image.uri is required.");
+            throw new SandboxValidationException("image.uri is required.");
         }
 
         var neverExpires = request.NeverExpires;
@@ -40,7 +130,13 @@ public sealed class OpenSandboxService(
                 ? null
                 : new SandboxNetworkPolicy
                 {
-                    DefaultAction = request.NetworkPolicy.DefaultAction ?? string.Empty
+                    DefaultAction = request.NetworkPolicy.DefaultAction ?? string.Empty,
+                    BlockCloudMetadata = request.NetworkPolicy.BlockCloudMetadata,
+                    EgressRules = request.NetworkPolicy.EgressRules?.Select(static r => new SandboxNetworkRule
+                    {
+                        Action = r.Action,
+                        Target = r.Target
+                    }).ToList()
                 },
             ResourceLimits = request.ResourceLimits == null
                 ? null
@@ -68,9 +164,13 @@ public sealed class OpenSandboxService(
         await DeleteExpiredAsync(cancellationToken);
         var records = (await store.ListAsync(cancellationToken)).ToList();
 
-        foreach (var record in records)
+        // When Docker Events live sync is active, rely on the event-updated store instead of N sequential inspects.
+        if (!_eventSyncActive)
         {
-            await RefreshRecordAsync(record, cancellationToken, save: true);
+            foreach (var record in records)
+            {
+                await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+            }
         }
 
         IEnumerable<SandboxRecord> query = records;
@@ -117,7 +217,11 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        if (!_eventSyncActive || string.IsNullOrWhiteSpace(record.LastKnownState))
+        {
+            await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        }
+
         return ToInfoResponse(record);
     }
 
@@ -129,7 +233,7 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         if (!string.Equals(record.LastKnownState, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase))
         {
             return null;
@@ -152,11 +256,16 @@ public sealed class OpenSandboxService(
         };
     }
 
-    public async Task<ExecuteCommandResponse?> ExecuteCommandAsync(string id, string command, CancellationToken cancellationToken)
+    public async Task<ExecuteCommandResponse?> ExecuteCommandAsync(string id, ExecuteCommandRequest request, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(command))
+        if (request == null || string.IsNullOrWhiteSpace(request.Command))
         {
-            throw new InvalidOperationException("command is required.");
+            throw new SandboxValidationException("command is required.");
+        }
+
+        if (request.TimeoutSeconds is <= 0)
+        {
+            throw new SandboxValidationException("timeoutSeconds must be greater than zero.");
         }
 
         var record = await GetActiveRecordAsync(id, cancellationToken);
@@ -165,13 +274,22 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         if (!string.Equals(record.LastKnownState, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Only running sandboxes support command execution.");
+            throw new SandboxConflictException("Only running sandboxes support command execution.");
         }
 
-        var result = await runtime.ExecuteAsync(record.ContainerName, command, cancellationToken);
+        var runtimeRequest = new SandboxCommandRequest
+        {
+            Command = request.Command,
+            WorkingDirectory = request.WorkingDirectory,
+            Env = request.Env,
+            TimeoutSeconds = request.TimeoutSeconds,
+            User = request.User
+        };
+
+        var result = await runtime.ExecuteAsync(record.ContainerName, runtimeRequest, cancellationToken);
         return result == null
             ? null
             : new ExecuteCommandResponse
@@ -182,6 +300,124 @@ public sealed class OpenSandboxService(
             };
     }
 
+    public async Task<(string ContainerName, SandboxCommandRequest RuntimeRequest)?> PrepareCommandStreamAsync(
+        string id,
+        ExecuteCommandRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.Command))
+        {
+            throw new SandboxValidationException("command is required.");
+        }
+
+        if (request.TimeoutSeconds is <= 0)
+        {
+            throw new SandboxValidationException("timeoutSeconds must be greater than zero.");
+        }
+
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        if (!string.Equals(record.LastKnownState, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new SandboxConflictException("Only running sandboxes support command execution.");
+        }
+
+        return (record.ContainerName, new SandboxCommandRequest
+        {
+            Command = request.Command,
+            WorkingDirectory = request.WorkingDirectory,
+            Env = request.Env,
+            TimeoutSeconds = request.TimeoutSeconds,
+            User = request.User
+        });
+    }
+
+    public async Task<SearchFilesResponse?> SearchFilesAsync(string id, SearchFilesRequest request, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        var matches = await runtime.SearchFilesAsync(
+            record.ContainerName,
+            new SandboxFileSearchRequest
+            {
+                RootPath = string.IsNullOrWhiteSpace(request.RootPath) ? "/" : request.RootPath,
+                NamePattern = request.NamePattern,
+                ContentPattern = request.ContentPattern,
+                MaxResults = request.MaxResults
+            },
+            cancellationToken);
+
+        return new SearchFilesResponse
+        {
+            RootPath = string.IsNullOrWhiteSpace(request.RootPath) ? "/" : request.RootPath,
+            Matches = matches.Select(static m => new FileSearchMatchResponse
+            {
+                Path = m.Path,
+                LineNumber = m.LineNumber,
+                LineText = m.LineText
+            }).ToList()
+        };
+    }
+
+    public async Task<SandboxFileReadResult?> ReadFileRawAsync(string id, string path, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        return await runtime.ReadFileAsync(record.ContainerName, path, cancellationToken);
+    }
+
+    public async Task<bool> WriteFileRawAsync(string id, string path, byte[] content, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return false;
+        }
+
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        await runtime.WriteFileAsync(record.ContainerName, path, content, cancellationToken);
+        return true;
+    }
+
+    public async Task<string> RenderPrometheusMetricsAsync(CancellationToken cancellationToken)
+    {
+        var records = await store.ListAsync(cancellationToken);
+        var byState = records
+            .GroupBy(static r => r.LastKnownState ?? SandboxStateNames.Creating, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("# HELP opensandbox_sandboxes_total Total sandboxes currently tracked by this server.");
+        sb.AppendLine("# TYPE opensandbox_sandboxes_total gauge");
+        sb.AppendLine($"opensandbox_sandboxes_total {records.Count}");
+        sb.AppendLine("# HELP opensandbox_sandboxes_by_state Sandboxes grouped by current state.");
+        sb.AppendLine("# TYPE opensandbox_sandboxes_by_state gauge");
+        foreach (var (state, count) in byState.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            sb.AppendLine($"opensandbox_sandboxes_by_state{{state=\"{state}\"}} {count}");
+        }
+
+        sb.AppendLine("# HELP opensandbox_event_sync_active Whether live Docker Events sync is currently active (1=active, 0=fallback).");
+        sb.AppendLine("# TYPE opensandbox_event_sync_active gauge");
+        sb.AppendLine($"opensandbox_event_sync_active {(_eventSyncActive ? 1 : 0)}");
+        return sb.ToString();
+    }
+
     public async Task<string?> GetTerminalContainerNameAsync(string id, CancellationToken cancellationToken)
     {
         var record = await GetActiveRecordAsync(id, cancellationToken);
@@ -190,7 +426,7 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         return string.Equals(record.LastKnownState, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase)
             ? record.ContainerName
             : null;
@@ -204,12 +440,12 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         var entries = await runtime.ListFilesAsync(record.ContainerName, path, cancellationToken);
         return new ListFilesResponse
         {
             Path = string.IsNullOrWhiteSpace(path) ? "/" : path,
-            Entries = entries.Select(entry => new FileEntryResponse
+            Entries = entries.Select(static entry => new FileEntryResponse
             {
                 Name = entry.Name,
                 Path = entry.Path,
@@ -228,7 +464,7 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         var file = await runtime.ReadFileAsync(record.ContainerName, path, cancellationToken);
         if (file == null)
         {
@@ -251,8 +487,17 @@ public sealed class OpenSandboxService(
             return false;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
-        var content = string.IsNullOrWhiteSpace(request.ContentBase64) ? [] : Convert.FromBase64String(request.ContentBase64);
+        byte[] content;
+        try
+        {
+            content = string.IsNullOrWhiteSpace(request.ContentBase64) ? [] : Convert.FromBase64String(request.ContentBase64);
+        }
+        catch (FormatException ex)
+        {
+            throw new SandboxValidationException("contentBase64 is not valid Base64.", innerException: ex);
+        }
+
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         await runtime.WriteFileAsync(record.ContainerName, request.Path, content, cancellationToken);
         return true;
     }
@@ -265,7 +510,7 @@ public sealed class OpenSandboxService(
             return false;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         await runtime.CreateDirectoryAsync(record.ContainerName, request.Path, cancellationToken);
         return true;
     }
@@ -278,7 +523,7 @@ public sealed class OpenSandboxService(
             return false;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         await runtime.MovePathAsync(record.ContainerName, request.SourcePath, request.DestinationPath, cancellationToken);
         return true;
     }
@@ -291,7 +536,7 @@ public sealed class OpenSandboxService(
             return false;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         await runtime.CopyPathAsync(record.ContainerName, request.SourcePath, request.DestinationPath, cancellationToken);
         return true;
     }
@@ -304,7 +549,7 @@ public sealed class OpenSandboxService(
             return false;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         await runtime.DeletePathAsync(record.ContainerName, path, recursive, cancellationToken);
         return true;
     }
@@ -331,7 +576,7 @@ public sealed class OpenSandboxService(
         }
 
         await runtime.PauseAsync(record.ContainerName, cancellationToken);
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         return ToInfoResponse(record);
     }
 
@@ -344,7 +589,7 @@ public sealed class OpenSandboxService(
         }
 
         await runtime.ResumeAsync(record.ContainerName, cancellationToken);
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         return ToInfoResponse(record);
     }
 
@@ -357,8 +602,45 @@ public sealed class OpenSandboxService(
         }
 
         await runtime.RestartAsync(record.ContainerName, cancellationToken);
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         return ToInfoResponse(record);
+    }
+
+    public async Task<CreateSandboxSnapshotResponse?> CreateSnapshotAsync(
+        string id,
+        CreateSandboxSnapshotRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.Repository))
+        {
+            throw new SandboxValidationException("repository is required.");
+        }
+
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        var snapshot = await runtime.SnapshotAsync(
+            record.ContainerName,
+            new SandboxSnapshotRequest
+            {
+                Repository = request.Repository,
+                Tag = string.IsNullOrWhiteSpace(request.Tag) ? $"sb-{record.Id[..Math.Min(8, record.Id.Length)]}" : request.Tag,
+                Comment = request.Comment,
+                PauseContainer = request.PauseContainer
+            },
+            cancellationToken);
+
+        return snapshot == null
+            ? null
+            : new CreateSandboxSnapshotResponse
+            {
+                ImageId = snapshot.ImageId,
+                ImageUri = snapshot.ImageUri,
+                CreatedAt = snapshot.CreatedAt
+            };
     }
 
     public async Task<RenewSandboxExpirationResponse?> RenewAsync(string id, DateTimeOffset expiresAt, CancellationToken cancellationToken)
@@ -380,7 +662,7 @@ public sealed class OpenSandboxService(
 
         if (expiresAt <= DateTimeOffset.UtcNow)
         {
-            throw new InvalidOperationException("expiresAt must be later than now.");
+            throw new SandboxValidationException("expiresAt must be later than now.");
         }
 
         record.ExpiresAt = expiresAt;
@@ -394,13 +676,18 @@ public sealed class OpenSandboxService(
 
     public async Task<EndpointResponse?> GetEndpointAsync(string id, int port, bool useServerProxy, HttpContext httpContext, CancellationToken cancellationToken)
     {
+        if (port is < 1 or > 65535)
+        {
+            throw new SandboxValidationException("port must be between 1 and 65535.");
+        }
+
         var record = await GetActiveRecordAsync(id, cancellationToken);
         if (record == null)
         {
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         if (!string.Equals(record.LastKnownState, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(record.LastKnownState, SandboxStateNames.Paused, StringComparison.OrdinalIgnoreCase))
         {
@@ -412,7 +699,7 @@ public sealed class OpenSandboxService(
             var access = signedProxyUrlService.CreateAccess(httpContext, record.Id, port);
             return new EndpointResponse
             {
-                EndpointAddress = $"{httpContext.Request.Host}{access.RelativePathAndQuery}",
+                EndpointAddress = access.EndpointAddress,
                 Url = access.AbsoluteUrl,
                 Headers = BuildAuthHeaders(httpContext),
                 ExpiresAt = access.ExpiresAt
@@ -439,20 +726,19 @@ public sealed class OpenSandboxService(
 
     public async Task<string?> ResolveProxyDestinationAsync(string id, int port, CancellationToken cancellationToken)
     {
+        if (port is < 1 or > 65535)
+        {
+            return null;
+        }
+
         var record = await GetActiveRecordAsync(id, cancellationToken);
         if (record == null)
         {
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
-        if (!string.Equals(record.LastKnownState, SandboxStateNames.Running, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        var publishedPort = await runtime.GetPublishedPortAsync(record.ContainerName, port, cancellationToken);
-        return publishedPort == null ? null : $"http://{_options.ProxyUpstreamHost}:{publishedPort.Value}";
+        var target = await runtime.ResolveProxyTargetAsync(record.ContainerName, port, _options.ProxyUpstreamHost, cancellationToken);
+        return target?.BaseUri;
     }
 
     public async Task<SandboxLogsResponse?> GetLogsAsync(string id, int tail, CancellationToken cancellationToken)
@@ -463,7 +749,7 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         var lines = await runtime.GetLogsAsync(record.ContainerName, tail, cancellationToken);
         return lines == null ? null : new SandboxLogsResponse { Lines = lines.ToList() };
     }
@@ -476,7 +762,7 @@ public sealed class OpenSandboxService(
             return null;
         }
 
-        await RefreshRecordAsync(record, cancellationToken, save: true);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
         return record.ContainerName;
     }
 
@@ -516,27 +802,42 @@ public sealed class OpenSandboxService(
         return record;
     }
 
-    private async Task RefreshRecordAsync(SandboxRecord record, CancellationToken cancellationToken, bool save = false)
+    private async Task RefreshRecordAsync(SandboxRecord record, CancellationToken cancellationToken, bool saveIfChanged = false)
     {
         var state = await runtime.InspectAsync(record.ContainerName, cancellationToken);
+        bool changed;
         if (state == null)
         {
-            record.LastKnownState = SandboxStateNames.Deleted;
-            record.LastKnownReason = SandboxStateNames.Deleted;
-            record.LastKnownMessage = "Container not found";
+            changed = ApplyStateChange(record, record.ContainerId, SandboxStateNames.Deleted, SandboxStateNames.Deleted, "Container not found");
         }
         else
         {
-            record.ContainerId = state.ContainerId;
-            record.LastKnownState = state.State;
-            record.LastKnownReason = state.Reason;
-            record.LastKnownMessage = state.Message;
+            changed = ApplyStateChange(record, state.ContainerId, state.State, state.Reason, state.Message);
         }
 
-        if (save)
+        if (saveIfChanged && changed)
         {
             await store.UpsertAsync(record, cancellationToken);
         }
+    }
+
+    private static bool ApplyStateChange(SandboxRecord record, string? containerId, string state, string? reason, string? message)
+    {
+        var changed = !string.Equals(record.ContainerId, containerId, StringComparison.Ordinal)
+                      || !string.Equals(record.LastKnownState, state, StringComparison.Ordinal)
+                      || !string.Equals(record.LastKnownReason, reason, StringComparison.Ordinal)
+                      || !string.Equals(record.LastKnownMessage, message, StringComparison.Ordinal);
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        record.ContainerId = containerId;
+        record.LastKnownState = state;
+        record.LastKnownReason = reason;
+        record.LastKnownMessage = message;
+        return true;
     }
 
     private static Dictionary<string, string>? BuildAuthHeaders(HttpContext httpContext)
@@ -614,7 +915,13 @@ public sealed class OpenSandboxService(
             ? null
             : new NetworkPolicy
             {
-                DefaultAction = record.NetworkPolicy.DefaultAction
+                DefaultAction = record.NetworkPolicy.DefaultAction,
+                BlockCloudMetadata = record.NetworkPolicy.BlockCloudMetadata,
+                EgressRules = record.NetworkPolicy.EgressRules?.Select(static r => new NetworkRule
+                {
+                    Action = r.Action,
+                    Target = r.Target
+                }).ToList()
             };
     }
 

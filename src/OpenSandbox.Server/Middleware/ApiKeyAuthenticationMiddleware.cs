@@ -1,4 +1,6 @@
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Options;
 using OpenSandbox.Server.Options;
 using OpenSandbox.Server.Proxy;
@@ -25,24 +27,8 @@ public sealed class ApiKeyAuthenticationMiddleware(RequestDelegate next)
         }
 
         var options = optionsAccessor.Value;
-        if (options.Tokens.Count == 0)
+        if (TryAuthorizeTokenHeaders(context, options))
         {
-            await next(context);
-            return;
-        }
-
-        if (TryReadApiKey(context, options.Tokens, out var apiKey))
-        {
-            context.Items["OpenSandbox.AuthHeaderName"] = "OPEN-SANDBOX-API-KEY";
-            context.Items["OpenSandbox.AuthHeaderValue"] = apiKey;
-            await next(context);
-            return;
-        }
-
-        if (TryReadBearer(context, options.Tokens, out var bearerHeader))
-        {
-            context.Items["OpenSandbox.AuthHeaderName"] = "Authorization";
-            context.Items["OpenSandbox.AuthHeaderValue"] = bearerHeader;
             await next(context);
             return;
         }
@@ -58,6 +44,30 @@ public sealed class ApiKeyAuthenticationMiddleware(RequestDelegate next)
         });
     }
 
+    internal static bool TryAuthorizeTokenHeaders(HttpContext context, OpenSandboxServerOptions options)
+    {
+        if (options.Tokens.Count == 0)
+        {
+            return true;
+        }
+
+        if (TryReadApiKey(context, options.Tokens, out var apiKey))
+        {
+            context.Items["OpenSandbox.AuthHeaderName"] = "OPEN-SANDBOX-API-KEY";
+            context.Items["OpenSandbox.AuthHeaderValue"] = apiKey;
+            return true;
+        }
+
+        if (TryReadBearer(context, options.Tokens, out var bearerHeader))
+        {
+            context.Items["OpenSandbox.AuthHeaderName"] = "Authorization";
+            context.Items["OpenSandbox.AuthHeaderValue"] = bearerHeader;
+            return true;
+        }
+
+        return false;
+    }
+
     private static bool TryReadApiKey(HttpContext context, IReadOnlyCollection<string> tokens, out string apiKey)
     {
         apiKey = string.Empty;
@@ -68,7 +78,7 @@ public sealed class ApiKeyAuthenticationMiddleware(RequestDelegate next)
         }
 
         var value = headerValue.ToString();
-        if (tokens.Any(x => string.Equals(x, value, StringComparison.Ordinal)))
+        if (MatchesAnyTokenConstantTime(tokens, value))
         {
             apiKey = value;
             return true;
@@ -93,12 +103,28 @@ public sealed class ApiKeyAuthenticationMiddleware(RequestDelegate next)
             return false;
         }
 
-        if (tokens.Any(x => string.Equals(x, header.Parameter, StringComparison.Ordinal)))
+        if (MatchesAnyTokenConstantTime(tokens, header.Parameter))
         {
             bearerHeader = $"Bearer {header.Parameter}";
             return true;
         }
 
         return false;
+    }
+
+    private static bool MatchesAnyTokenConstantTime(IReadOnlyCollection<string> tokens, string candidate)
+    {
+        var candidateHash = SHA256.HashData(Encoding.UTF8.GetBytes(candidate));
+        var matched = false;
+        foreach (var token in tokens)
+        {
+            var tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+            if (CryptographicOperations.FixedTimeEquals(candidateHash, tokenHash))
+            {
+                matched = true;
+            }
+        }
+
+        return matched;
     }
 }

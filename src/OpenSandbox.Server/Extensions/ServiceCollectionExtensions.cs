@@ -25,6 +25,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<SignedProxyUrlService>();
         services.AddSingleton<OpenSandboxService>();
         services.AddHostedService<SandboxExpirationBackgroundService>();
+        services.AddHostedService<SandboxStateSyncBackgroundService>();
 
         services.AddHealthChecks();
         services.AddHttpForwarder();

@@ -45,6 +45,40 @@ public static class SandboxFileEndpoints
             return ok ? Results.Ok(new { success = true }) : Results.NotFound();
         });
 
+        v1.MapGet("/sandboxes/{id}/files/raw", async (string id, HttpContext httpContext, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
+        {
+            var path = httpContext.Request.Query["path"].ToString();
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return Results.BadRequest(new { error = new { code = "InvalidArgument", message = "path is required." } });
+            }
+
+            var result = await sandboxService.ReadFileRawAsync(id, path, cancellationToken);
+            return result == null
+                ? Results.NotFound()
+                : Results.File(result.Content, "application/octet-stream", result.FileName);
+        });
+
+        v1.MapPut("/sandboxes/{id}/files/raw", async (string id, HttpContext httpContext, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
+        {
+            var path = httpContext.Request.Query["path"].ToString();
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return Results.BadRequest(new { error = new { code = "InvalidArgument", message = "path is required." } });
+            }
+
+            using var ms = new MemoryStream();
+            await httpContext.Request.Body.CopyToAsync(ms, cancellationToken);
+            var ok = await sandboxService.WriteFileRawAsync(id, path, ms.ToArray(), cancellationToken);
+            return ok ? Results.Ok(new { success = true }) : Results.NotFound();
+        });
+
+        v1.MapPost("/sandboxes/{id}/files/search", async (string id, SearchFilesRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
+        {
+            var result = await sandboxService.SearchFilesAsync(id, request, cancellationToken);
+            return result == null ? Results.NotFound() : Results.Ok(result);
+        });
+
         v1.MapPost("/sandboxes/{id}/directories", async (string id, CreateDirectoryRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.Path))

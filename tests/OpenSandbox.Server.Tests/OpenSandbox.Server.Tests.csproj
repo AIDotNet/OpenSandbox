@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OpenSandbox.Abstractions\OpenSandbox.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\OpenSandbox.Contracts\OpenSandbox.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\OpenSandbox.Runtime.Docker\OpenSandbox.Runtime.Docker.csproj" />
+    <ProjectReference Include="..\..\src\OpenSandbox.Store.FileSystem\OpenSandbox.Store.FileSystem.csproj" />
+    <ProjectReference Include="..\..\src\OpenSandbox.Server\OpenSandbox.Server.csproj" />
+  </ItemGroup>
+</Project>

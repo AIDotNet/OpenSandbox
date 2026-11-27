@@ -13,6 +13,7 @@ public sealed class SignedProxyUrlService
 
     private readonly byte[] _signingKey;
     private readonly int _lifetimeMinutes;
+    private readonly string? _subdomainScheme;
 
     public SignedProxyUrlService(IOptions<OpenSandboxServerOptions> options)
     {
@@ -22,24 +23,47 @@ public sealed class SignedProxyUrlService
             : value.Tokens.FirstOrDefault();
         if (string.IsNullOrWhiteSpace(secret))
         {
-            secret = Guid.NewGuid().ToString("N");
+            secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         }
 
         _signingKey = Encoding.UTF8.GetBytes(secret);
         _lifetimeMinutes = Math.Max(1, value.Proxy.SignedUrlLifetimeMinutes);
+        SubdomainBaseDomain = NormalizeBaseDomain(value.Proxy.SubdomainBaseDomain);
+        _subdomainScheme = string.IsNullOrWhiteSpace(value.Proxy.SubdomainScheme)
+            ? null
+            : value.Proxy.SubdomainScheme.Trim().ToLowerInvariant();
     }
+
+    public string? SubdomainBaseDomain { get; }
 
     public SignedProxyAccess CreateAccess(HttpContext httpContext, string sandboxId, int port)
     {
-        var basePath = $"{httpContext.Request.PathBase}/v1/sandboxes/{Uri.EscapeDataString(sandboxId)}/proxy/{port}";
         var expiresAt = DateTimeOffset.UtcNow.AddMinutes(_lifetimeMinutes);
         var expiresUnixTimeSeconds = expiresAt.ToUnixTimeSeconds();
-        var signature = ComputeSignature(basePath, expiresUnixTimeSeconds);
-        var relativePathAndQuery = $"{basePath}/?{ExpiresQueryKey}={expiresUnixTimeSeconds}&{SignatureQueryKey}={signature}";
+
+        if (!string.IsNullOrWhiteSpace(SubdomainBaseDomain))
+        {
+            var scope = BuildSubdomainScope(sandboxId, port);
+            var signature = ComputeSignature(scope, expiresUnixTimeSeconds);
+            var scheme = _subdomainScheme ?? httpContext.Request.Scheme;
+            var hostPortSuffix = ResolvePublicPortSuffix(httpContext.Request.Host, scheme);
+            var subdomainHost = $"{port}-{sandboxId}.{SubdomainBaseDomain}{hostPortSuffix}";
+            var relativePathAndQuery = $"/?{ExpiresQueryKey}={expiresUnixTimeSeconds}&{SignatureQueryKey}={signature}";
+            return new SignedProxyAccess(
+                relativePathAndQuery,
+                $"{scheme}://{subdomainHost}{relativePathAndQuery}",
+                $"{subdomainHost}{relativePathAndQuery}",
+                expiresAt);
+        }
+
+        var basePath = $"{httpContext.Request.PathBase}/v1/sandboxes/{Uri.EscapeDataString(sandboxId)}/proxy/{port}";
+        var pathSignature = ComputeSignature(basePath, expiresUnixTimeSeconds);
+        var pathRelative = $"{basePath}/?{ExpiresQueryKey}={expiresUnixTimeSeconds}&{SignatureQueryKey}={pathSignature}";
 
         return new SignedProxyAccess(
-            relativePathAndQuery,
-            $"{httpContext.Request.Scheme}://{httpContext.Request.Host}{relativePathAndQuery}",
+            pathRelative,
+            $"{httpContext.Request.Scheme}://{httpContext.Request.Host}{pathRelative}",
+            $"{httpContext.Request.Host}{pathRelative}",
             expiresAt);
     }
 
@@ -50,35 +74,81 @@ public sealed class SignedProxyUrlService
             return false;
         }
 
-        if (!TryValidateFromQuery(httpContext, basePath, out var expiresAt)
-            && !TryValidateFromCookie(httpContext, basePath, out expiresAt))
+        return TryAuthorizeScope(httpContext, basePath, cookiePath: basePath);
+    }
+
+    public bool TryAuthorizeSubdomain(HttpContext httpContext, string sandboxId, int port)
+    {
+        var scope = BuildSubdomainScope(sandboxId, port);
+        return TryAuthorizeScope(httpContext, scope, cookiePath: "/");
+    }
+
+    public bool TryParseSubdomainHost(string? host, out string sandboxId, out int port)
+    {
+        sandboxId = string.Empty;
+        port = 0;
+
+        if (string.IsNullOrWhiteSpace(SubdomainBaseDomain) || string.IsNullOrWhiteSpace(host))
         {
             return false;
         }
 
-        var renewedExpiresAt = RenewExpiresAt(expiresAt);
-        AppendCookie(httpContext, basePath, renewedExpiresAt);
+        var normalizedHost = host.Trim().TrimEnd('.').ToLowerInvariant();
+        var suffix = "." + SubdomainBaseDomain;
+        if (!normalizedHost.EndsWith(suffix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var label = normalizedHost[..^suffix.Length];
+        if (string.IsNullOrWhiteSpace(label) || label.Contains('.'))
+        {
+            return false;
+        }
+
+        var dashIndex = label.IndexOf('-');
+        if (dashIndex <= 0 || dashIndex >= label.Length - 1)
+        {
+            return false;
+        }
+
+        var portPart = label[..dashIndex];
+        var idPart = label[(dashIndex + 1)..];
+        if (!int.TryParse(portPart, out var parsedPort) || parsedPort is < 1 or > 65535 || string.IsNullOrWhiteSpace(idPart))
+        {
+            return false;
+        }
+
+        port = parsedPort;
+        sandboxId = idPart;
+        return true;
+    }
+
+    private bool TryAuthorizeScope(HttpContext httpContext, string scope, string cookiePath)
+    {
+        if (!TryValidateFromQuery(httpContext, scope, out _)
+            && !TryValidateFromCookie(httpContext, scope, out _))
+        {
+            return false;
+        }
+
+        // Fixed sliding window from current UTC time (does not cumulatively extend past now + lifetime).
+        var renewedExpiresAt = DateTimeOffset.UtcNow.AddMinutes(_lifetimeMinutes);
+        AppendCookie(httpContext, scope, cookiePath, renewedExpiresAt);
         httpContext.Items["OpenSandbox.ProxySignedExpiresAt"] = renewedExpiresAt;
         RemoveAuthQueryParameters(httpContext);
         return true;
     }
 
-    private DateTimeOffset RenewExpiresAt(DateTimeOffset currentExpiresAt)
-    {
-        var now = DateTimeOffset.UtcNow;
-        var start = currentExpiresAt > now ? currentExpiresAt : now;
-        return start.AddMinutes(_lifetimeMinutes);
-    }
-
-    private bool TryValidateFromQuery(HttpContext httpContext, string basePath, out DateTimeOffset expiresAt)
+    private bool TryValidateFromQuery(HttpContext httpContext, string scope, out DateTimeOffset expiresAt)
     {
         expiresAt = default;
         var expiresRaw = httpContext.Request.Query[ExpiresQueryKey].ToString();
         var signature = httpContext.Request.Query[SignatureQueryKey].ToString();
-        return TryValidateSignature(basePath, expiresRaw, signature, out expiresAt);
+        return TryValidateSignature(scope, expiresRaw, signature, out expiresAt);
     }
 
-    private bool TryValidateFromCookie(HttpContext httpContext, string basePath, out DateTimeOffset expiresAt)
+    private bool TryValidateFromCookie(HttpContext httpContext, string scope, out DateTimeOffset expiresAt)
     {
         expiresAt = default;
         if (!httpContext.Request.Cookies.TryGetValue(CookieName, out var value) || string.IsNullOrWhiteSpace(value))
@@ -87,10 +157,10 @@ public sealed class SignedProxyUrlService
         }
 
         var parts = value.Split('.', 2, StringSplitOptions.TrimEntries);
-        return parts.Length == 2 && TryValidateSignature(basePath, parts[0], parts[1], out expiresAt);
+        return parts.Length == 2 && TryValidateSignature(scope, parts[0], parts[1], out expiresAt);
     }
 
-    private bool TryValidateSignature(string basePath, string expiresRaw, string signature, out DateTimeOffset expiresAt)
+    private bool TryValidateSignature(string scope, string expiresRaw, string signature, out DateTimeOffset expiresAt)
     {
         expiresAt = default;
         if (string.IsNullOrWhiteSpace(expiresRaw)
@@ -106,31 +176,31 @@ public sealed class SignedProxyUrlService
             return false;
         }
 
-        var expectedSignature = ComputeSignature(basePath, expiresUnixTimeSeconds);
+        var expectedSignature = ComputeSignature(scope, expiresUnixTimeSeconds);
         return signature.Length == expectedSignature.Length
                && CryptographicOperations.FixedTimeEquals(
                    Encoding.ASCII.GetBytes(signature),
                    Encoding.ASCII.GetBytes(expectedSignature));
     }
 
-    private void AppendCookie(HttpContext httpContext, string basePath, DateTimeOffset expiresAt)
+    private void AppendCookie(HttpContext httpContext, string scope, string cookiePath, DateTimeOffset expiresAt)
     {
         var expiresUnixTimeSeconds = expiresAt.ToUnixTimeSeconds();
-        var signature = ComputeSignature(basePath, expiresUnixTimeSeconds);
+        var signature = ComputeSignature(scope, expiresUnixTimeSeconds);
         var value = $"{expiresUnixTimeSeconds}.{signature}";
 
         httpContext.Response.Cookies.Append(CookieName, value, new CookieOptions
         {
             HttpOnly = true,
             IsEssential = true,
-            Path = basePath,
+            Path = cookiePath,
             Secure = httpContext.Request.IsHttps,
             SameSite = SameSiteMode.Lax,
             Expires = expiresAt
         });
     }
 
-    private void RemoveAuthQueryParameters(HttpContext httpContext)
+    private static void RemoveAuthQueryParameters(HttpContext httpContext)
     {
         if (!httpContext.Request.Query.ContainsKey(ExpiresQueryKey)
             && !httpContext.Request.Query.ContainsKey(SignatureQueryKey))
@@ -156,11 +226,36 @@ public sealed class SignedProxyUrlService
         httpContext.Request.QueryString = QueryString.Create(pairs);
     }
 
-    private string ComputeSignature(string basePath, long expiresUnixTimeSeconds)
+    private string ComputeSignature(string scope, long expiresUnixTimeSeconds)
     {
         using var hmac = new HMACSHA256(_signingKey);
-        var payload = Encoding.UTF8.GetBytes($"{basePath}|{expiresUnixTimeSeconds}");
+        var payload = Encoding.UTF8.GetBytes($"{scope}|{expiresUnixTimeSeconds}");
         return Convert.ToHexString(hmac.ComputeHash(payload)).ToLowerInvariant();
+    }
+
+    private static string BuildSubdomainScope(string sandboxId, int port)
+        => $"subdomain:{sandboxId.ToLowerInvariant()}:{port}";
+
+    private static string? NormalizeBaseDomain(string? domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain))
+        {
+            return null;
+        }
+
+        return domain.Trim().Trim('.').ToLowerInvariant();
+    }
+
+    private static string ResolvePublicPortSuffix(HostString host, string scheme)
+    {
+        if (!host.Port.HasValue)
+        {
+            return string.Empty;
+        }
+
+        var isDefault = (string.Equals(scheme, "http", StringComparison.OrdinalIgnoreCase) && host.Port.Value == 80)
+                        || (string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase) && host.Port.Value == 443);
+        return isDefault ? string.Empty : $":{host.Port.Value}";
     }
 
     private static bool TryGetProxyBasePath(PathString pathBase, PathString path, out string basePath)
@@ -187,4 +282,8 @@ public sealed class SignedProxyUrlService
     }
 }
 
-public readonly record struct SignedProxyAccess(string RelativePathAndQuery, string AbsoluteUrl, DateTimeOffset ExpiresAt);
+public readonly record struct SignedProxyAccess(
+    string RelativePathAndQuery,
+    string AbsoluteUrl,
+    string EndpointAddress,
+    DateTimeOffset ExpiresAt);

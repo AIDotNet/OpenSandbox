@@ -9,12 +9,16 @@ builder.Services.AddOpenSandboxServer(builder.Configuration);
 
 var app = builder.Build();
 
+app.UseMiddleware<GlobalExceptionHandlingMiddleware>();
 app.UseWebSockets();
+app.UseMiddleware<SubdomainProxyMiddleware>();
 app.UseSwagger(c =>
 {
     c.RouteTemplate = "openapi/{documentName}.json";
 });
 app.MapHealthChecks("/health", new HealthCheckOptions());
+app.MapGet("/metrics", async (OpenSandbox.Server.Services.OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
+    Results.Text(await sandboxService.RenderPrometheusMetricsAsync(cancellationToken), "text/plain; version=0.0.4; charset=utf-8"));
 app.UseMiddleware<ApiKeyAuthenticationMiddleware>();
 
 var v1 = app.MapGroup("/v1");
