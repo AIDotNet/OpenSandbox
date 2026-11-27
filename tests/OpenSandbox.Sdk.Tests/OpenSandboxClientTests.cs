@@ -41,9 +41,28 @@ public sealed class OpenSandboxClientTests
         var usage = await client.GetSandboxUsageAsync("sb-1");
         var endpoint = await client.GetSandboxEndpointAsync("sb-1", 8080);
         var exec = await client.ExecuteCommandAsync("sb-1", "echo hi");
+        var execOpts = await client.ExecuteCommandAsync("sb-1", new ExecuteSandboxCommandRequest
+        {
+            Command = "pwd",
+            WorkingDirectory = "/workspace",
+            TimeoutSeconds = 30
+        });
+        var streamEvents = new List<CommandStreamEvent>();
+        await foreach (var evt in client.ExecuteCommandStreamAsync("sb-1", new ExecuteSandboxCommandRequest { Command = "echo stream" }))
+        {
+            streamEvents.Add(evt);
+        }
+
+        var uploadedRaw = await client.UploadFileRawAsync("sb-1", "/tmp/data.bin", [9, 8, 7]);
+        var downloadedRaw = await client.DownloadFileRawAsync("sb-1", "/tmp/data.bin");
+        var search = await client.SearchFilesAsync("sb-1", new SearchSandboxFilesRequest { RootPath = "/workspace", NamePattern = "*.cs" });
         var logs = await client.GetSandboxLogsAsync("sb-1", 50);
+        var moved = await client.MovePathAsync("sb-1", new MoveSandboxPathRequest { SourcePath = "/a", DestinationPath = "/b" });
+        var copied = await client.CopyPathAsync("sb-1", new CopySandboxPathRequest { SourcePath = "/b", DestinationPath = "/c" });
         var paused = await client.PauseSandboxAsync("sb-1");
         var resumed = await client.ResumeSandboxAsync("sb-1");
+        var restarted = await client.RestartSandboxAsync("sb-1");
+        var snapshot = await client.CreateSnapshotAsync("sb-1", new CreateSandboxSnapshotRequest { Repository = "demo/snap", Tag = "v1" });
         var renewed = await client.RenewSandboxExpirationAsync("sb-1", DateTimeOffset.UtcNow.AddMinutes(30));
         var deleted = await client.DeleteSandboxAsync("sb-1");
         var terminalUri = client.BuildTerminalWebSocketUri("sb-1");
@@ -57,9 +76,19 @@ public sealed class OpenSandboxClientTests
         Assert.Equal(12.5m, usage?.CpuPercent);
         Assert.Equal("https://demo.local/sb-1", endpoint?.Url);
         Assert.Equal(0, exec?.ExitCode);
+        Assert.Equal(0, execOpts?.ExitCode);
+        Assert.Equal(2, streamEvents.Count);
+        Assert.Equal("exit", streamEvents[1].Type);
+        Assert.True(uploadedRaw);
+        Assert.Equal(new byte[] { 9, 8, 7 }, downloadedRaw);
+        Assert.Single(search!.Matches);
         Assert.Equal(2, logs?.Lines.Count);
+        Assert.True(moved);
+        Assert.True(copied);
         Assert.Equal("Paused", paused?.Status?.State);
         Assert.Equal("Running", resumed?.Status?.State);
+        Assert.Equal("Running", restarted?.Status?.State);
+        Assert.Equal("demo/snap:v1", snapshot?.ImageUri);
         Assert.NotNull(renewed?.ExpiresAt);
         Assert.True(deleted);
         Assert.Equal("ws", terminalUri.Scheme);
@@ -217,9 +246,24 @@ public sealed class OpenSandboxClientTests
         }));
         app.MapPost("/v1/sandboxes/{id}/exec", async (HttpContext context, string id) =>
         {
-            _ = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(context.Request.Body);
+            _ = await JsonSerializer.DeserializeAsync<JsonElement>(context.Request.Body);
             return Results.Ok(new CommandExecutionResult { ExitCode = 0, StdOut = "hi", StdErr = string.Empty });
         });
+        app.MapPost("/v1/sandboxes/{id}/exec/stream", async (HttpContext context, string id) =>
+        {
+            context.Response.ContentType = "text/event-stream";
+            await context.Response.WriteAsync("event: stdout\ndata: {\"type\":\"stdout\",\"data\":\"hi\\n\"}\n\n");
+            await context.Response.WriteAsync("event: exit\ndata: {\"type\":\"exit\",\"exitCode\":0}\n\n");
+        });
+        app.MapPut("/v1/sandboxes/{id}/files/raw", (string id) => Results.Ok(new { success = true }));
+        app.MapGet("/v1/sandboxes/{id}/files/raw", (string id) => Results.Bytes([9, 8, 7], "application/octet-stream"));
+        app.MapPost("/v1/sandboxes/{id}/files/search", (string id) => Results.Ok(new SandboxFileSearchResult
+        {
+            RootPath = "/workspace",
+            Matches = [new SandboxFileSearchMatch { Path = "/workspace/Program.cs" }]
+        }));
+        app.MapPost("/v1/sandboxes/{id}/files/move", (string id) => Results.Ok(new { success = true }));
+        app.MapPost("/v1/sandboxes/{id}/files/copy", (string id) => Results.Ok(new { success = true }));
         app.MapPost("/v1/sandboxes/{id}/pause", (string id) => Results.Ok(new Sandbox
         {
             Id = id,
@@ -229,6 +273,17 @@ public sealed class OpenSandboxClientTests
         {
             Id = id,
             Status = new SandboxStatus { State = "Running" }
+        }));
+        app.MapPost("/v1/sandboxes/{id}/restart", (string id) => Results.Ok(new Sandbox
+        {
+            Id = id,
+            Status = new SandboxStatus { State = "Running" }
+        }));
+        app.MapPost("/v1/sandboxes/{id}/snapshot", (string id) => Results.Ok(new SandboxSnapshotResult
+        {
+            ImageId = "sha256:abc",
+            ImageUri = "demo/snap:v1",
+            CreatedAt = DateTimeOffset.UtcNow
         }));
         app.MapPost("/v1/sandboxes/{id}/renew-expiration", async (HttpContext context, string id) =>
         {

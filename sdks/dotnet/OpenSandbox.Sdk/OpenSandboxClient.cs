@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -120,13 +121,73 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
 
     public Task<CommandExecutionResult?> ExecuteCommandAsync(string sandboxId, string command, CancellationToken cancellationToken = default)
     {
+        return ExecuteCommandAsync(sandboxId, new ExecuteSandboxCommandRequest { Command = command }, cancellationToken);
+    }
+
+    public Task<CommandExecutionResult?> ExecuteCommandAsync(string sandboxId, ExecuteSandboxCommandRequest request, CancellationToken cancellationToken = default)
+    {
         EnsureSandboxId(sandboxId);
-        if (string.IsNullOrWhiteSpace(command))
+        if (request == null || string.IsNullOrWhiteSpace(request.Command))
         {
             throw new InvalidOperationException("Command is required.");
         }
 
-        return SendOptionalAsync<CommandExecutionResult>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/exec", new { command }, "Execute command", cancellationToken);
+        return SendOptionalAsync<CommandExecutionResult>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/exec", request, "Execute command", cancellationToken);
+    }
+
+    public async IAsyncEnumerable<CommandStreamEvent> ExecuteCommandStreamAsync(
+        string sandboxId,
+        ExecuteSandboxCommandRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (request == null || string.IsNullOrWhiteSpace(request.Command))
+        {
+            throw new InvalidOperationException("Command is required.");
+        }
+
+        using var httpRequest = CreateRequest(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/exec/stream", request);
+        httpRequest.Headers.Accept.Clear();
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+
+        using var response = await _httpClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            yield break;
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateExceptionAsync("Execute command stream", response, cancellationToken);
+        }
+
+        using var stream = await response.Content.ReadAsStreamAsync();
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var line = await reader.ReadLineAsync();
+            if (line == null)
+            {
+                yield break;
+            }
+
+            if (!line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var json = line.Substring(5).Trim();
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                continue;
+            }
+
+            var evt = JsonSerializer.Deserialize<CommandStreamEvent>(json, JsonOptions);
+            if (evt != null)
+            {
+                yield return evt;
+            }
+        }
     }
 
     public Task<SandboxLogsResult?> GetSandboxLogsAsync(string sandboxId, int tail = 200, CancellationToken cancellationToken = default)
@@ -151,6 +212,17 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
         return SendOptionalAsync<SandboxFileListResult>(HttpMethod.Get, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files?path={Uri.EscapeDataString(path)}", null, "List files", cancellationToken);
     }
 
+    public Task<SandboxFileSearchResult?> SearchFilesAsync(string sandboxId, SearchSandboxFilesRequest request, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (request == null)
+        {
+            throw new ArgumentNullException(nameof(request));
+        }
+
+        return SendOptionalAsync<SandboxFileSearchResult>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files/search", request, "Search files", cancellationToken);
+    }
+
     public Task<SandboxFileReadResult?> ReadFileAsync(string sandboxId, string path, CancellationToken cancellationToken = default)
     {
         EnsureSandboxId(sandboxId);
@@ -160,6 +232,29 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
         }
 
         return SendOptionalAsync<SandboxFileReadResult>(HttpMethod.Get, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files/content?path={Uri.EscapeDataString(path)}", null, "Read file", cancellationToken);
+    }
+
+    public async Task<byte[]?> DownloadFileRawAsync(string sandboxId, string path, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException("Path is required.");
+        }
+
+        using var httpRequest = CreateRequest(HttpMethod.Get, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files/raw?path={Uri.EscapeDataString(path)}", null);
+        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateExceptionAsync("Download file", response, cancellationToken);
+        }
+
+        return await response.Content.ReadAsByteArrayAsync();
     }
 
     public async Task<bool> WriteFileAsync(string sandboxId, WriteSandboxFileRequest request, CancellationToken cancellationToken = default)
@@ -185,6 +280,32 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
         return true;
     }
 
+    public async Task<bool> UploadFileRawAsync(string sandboxId, string path, byte[] content, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException("Path is required.");
+        }
+
+        using var httpRequest = CreateRequest(HttpMethod.Put, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files/raw?path={Uri.EscapeDataString(path)}", null);
+        httpRequest.Content = new ByteArrayContent(content ?? Array.Empty<byte>());
+        httpRequest.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateExceptionAsync("Upload file", response, cancellationToken);
+        }
+
+        return true;
+    }
+
     public async Task<bool> CreateDirectoryAsync(string sandboxId, CreateSandboxDirectoryRequest request, CancellationToken cancellationToken = default)
     {
         EnsureSandboxId(sandboxId);
@@ -203,6 +324,52 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
         if (!response.IsSuccessStatusCode)
         {
             throw await CreateExceptionAsync("Create directory", response, cancellationToken);
+        }
+
+        return true;
+    }
+
+    public async Task<bool> MovePathAsync(string sandboxId, MoveSandboxPathRequest request, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (request == null || string.IsNullOrWhiteSpace(request.SourcePath) || string.IsNullOrWhiteSpace(request.DestinationPath))
+        {
+            throw new InvalidOperationException("SourcePath and DestinationPath are required.");
+        }
+
+        using var httpRequest = CreateRequest(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files/move", request);
+        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateExceptionAsync("Move path", response, cancellationToken);
+        }
+
+        return true;
+    }
+
+    public async Task<bool> CopyPathAsync(string sandboxId, CopySandboxPathRequest request, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (request == null || string.IsNullOrWhiteSpace(request.SourcePath) || string.IsNullOrWhiteSpace(request.DestinationPath))
+        {
+            throw new InvalidOperationException("SourcePath and DestinationPath are required.");
+        }
+
+        using var httpRequest = CreateRequest(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/files/copy", request);
+        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await CreateExceptionAsync("Copy path", response, cancellationToken);
         }
 
         return true;
@@ -241,6 +408,23 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
     {
         EnsureSandboxId(sandboxId);
         return SendOptionalAsync<Sandbox>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/resume", null, "Resume sandbox", cancellationToken);
+    }
+
+    public Task<Sandbox?> RestartSandboxAsync(string sandboxId, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        return SendOptionalAsync<Sandbox>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/restart", null, "Restart sandbox", cancellationToken);
+    }
+
+    public Task<SandboxSnapshotResult?> CreateSnapshotAsync(string sandboxId, CreateSandboxSnapshotRequest request, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (request == null || string.IsNullOrWhiteSpace(request.Repository))
+        {
+            throw new InvalidOperationException("Repository is required.");
+        }
+
+        return SendOptionalAsync<SandboxSnapshotResult>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/snapshot", request, "Create sandbox snapshot", cancellationToken);
     }
 
     public Task<RenewSandboxExpirationResult?> RenewSandboxExpirationAsync(string sandboxId, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)

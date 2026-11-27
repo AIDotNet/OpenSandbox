@@ -32,3 +32,40 @@ public sealed class CreateSandboxDirectoryRequest
 {
     public string Path { get; set; } = string.Empty;
 }
+
+public sealed class MoveSandboxPathRequest
+{
+    public string SourcePath { get; set; } = string.Empty;
+    public string DestinationPath { get; set; } = string.Empty;
+}
+
+public sealed class CopySandboxPathRequest
+{
+    public string SourcePath { get; set; } = string.Empty;
+    public string DestinationPath { get; set; } = string.Empty;
+}
+
+public sealed class ExecuteSandboxCommandRequest
+{
+    public string Command { get; set; } = string.Empty;
+    public string? WorkingDirectory { get; set; }
+    public Dictionary<string, string>? Env { get; set; }
+    public int? TimeoutSeconds { get; set; }
+    public string? User { get; set; }
+}
+
+public sealed class SearchSandboxFilesRequest
+{
+    public string RootPath { get; set; } = "/";
+    public string? NamePattern { get; set; }
+    public string? ContentPattern { get; set; }
+    public int MaxResults { get; set; } = 100;
+}
+
+public sealed class CreateSandboxSnapshotRequest
+{
+    public string Repository { get; set; } = string.Empty;
+    public string? Tag { get; set; }
+    public string? Comment { get; set; }
+    public bool PauseContainer { get; set; } = true;
+}

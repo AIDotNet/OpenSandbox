@@ -25,9 +25,17 @@ public sealed class SandboxVolume
     public SandboxHostVolume? Host { get; set; }
 }
 
+public sealed class SandboxNetworkRule
+{
+    public string Action { get; set; } = "Allow";
+    public string Target { get; set; } = string.Empty;
+}
+
 public sealed class SandboxNetworkPolicy
 {
     public string? DefaultAction { get; set; }
+    public List<SandboxNetworkRule>? EgressRules { get; set; }
+    public bool? BlockCloudMetadata { get; set; }
 }
 
 public sealed class SandboxStatus

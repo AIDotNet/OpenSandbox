@@ -54,6 +54,13 @@ public sealed class CommandExecutionResult
     public string StdErr { get; set; } = string.Empty;
 }
 
+public sealed class CommandStreamEvent
+{
+    public string Type { get; set; } = "stdout";
+    public string? Data { get; set; }
+    public int? ExitCode { get; set; }
+}
+
 public sealed class RenewSandboxExpirationResult
 {
     public DateTimeOffset? ExpiresAt { get; set; }
@@ -85,4 +92,24 @@ public sealed class SandboxFileReadResult
     public string Path { get; set; } = string.Empty;
     public string FileName { get; set; } = string.Empty;
     public string ContentBase64 { get; set; } = string.Empty;
+}
+
+public sealed class SandboxFileSearchMatch
+{
+    public string Path { get; set; } = string.Empty;
+    public int? LineNumber { get; set; }
+    public string? LineText { get; set; }
+}
+
+public sealed class SandboxFileSearchResult
+{
+    public string RootPath { get; set; } = "/";
+    public List<SandboxFileSearchMatch> Matches { get; set; } = new();
+}
+
+public sealed class SandboxSnapshotResult
+{
+    public string ImageId { get; set; } = string.Empty;
+    public string ImageUri { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; set; }
 }
