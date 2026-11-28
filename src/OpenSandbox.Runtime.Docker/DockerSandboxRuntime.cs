@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Formats.Tar;
 using System.Globalization;
 using System.Net;
@@ -353,6 +354,145 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
         catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
             throw new SandboxNotFoundException("Docker container not found.", innerException: ex);
+        }
+    }
+
+    public async Task<SandboxThrottleResult?> ThrottleAsync(string containerName, int? bandwidthMbps, CancellationToken cancellationToken)
+    {
+        var inspected = await _client.InspectContainerAsync(containerName, cancellationToken);
+        if (inspected == null)
+        {
+            return null;
+        }
+
+        int? effectiveMbps = bandwidthMbps is > 0 ? bandwidthMbps.Value : null;
+        if (!OperatingSystem.IsLinux())
+        {
+            return new SandboxThrottleResult(
+                effectiveMbps,
+                AppliedOnHost: false,
+                InterfaceName: null,
+                Message: "Host tc bandwidth throttling requires Linux; recorded target limit only.");
+        }
+
+        var pid = inspected.State?.Pid ?? 0;
+        if (inspected.State?.Running != true || pid <= 0)
+        {
+            return new SandboxThrottleResult(
+                effectiveMbps,
+                AppliedOnHost: false,
+                InterfaceName: null,
+                Message: "Container is not running; host tc rule skipped.");
+        }
+
+        var veth = await ResolveHostVethInterfaceAsync(pid, cancellationToken);
+        if (string.IsNullOrWhiteSpace(veth))
+        {
+            return new SandboxThrottleResult(
+                effectiveMbps,
+                AppliedOnHost: false,
+                InterfaceName: null,
+                Message: "Unable to resolve host veth interface for container; tc rule skipped.");
+        }
+
+        string[] tcArgs = effectiveMbps.HasValue
+            ? ["qdisc", "replace", "dev", veth, "root", "tbf", "rate", $"{effectiveMbps.Value}mbit", "burst", "256kbit", "latency", "50ms"]
+            : ["qdisc", "del", "dev", veth, "root"];
+
+        var (exitCode, stderr) = await RunHostCommandAsync("tc", tcArgs, cancellationToken);
+        if (exitCode != 0 && !(!effectiveMbps.HasValue && stderr.Contains("No such file", StringComparison.OrdinalIgnoreCase)))
+        {
+            _logger.LogWarning("tc command failed for container {ContainerName} ({Veth}): {StdErr}", containerName, veth, stderr.Trim());
+            return new SandboxThrottleResult(
+                effectiveMbps,
+                AppliedOnHost: false,
+                InterfaceName: veth,
+                Message: $"tc failed (exit {exitCode}): {stderr.Trim()}");
+        }
+
+        return new SandboxThrottleResult(
+            effectiveMbps,
+            AppliedOnHost: true,
+            InterfaceName: veth,
+            Message: effectiveMbps.HasValue ? $"Applied {effectiveMbps.Value} Mbps egress limit on {veth}." : $"Removed egress limit on {veth}.");
+    }
+
+    private static async Task<string?> ResolveHostVethInterfaceAsync(int containerPid, CancellationToken cancellationToken)
+    {
+        var (exitCode, stdout) = await RunHostCommandAsync(
+            "nsenter",
+            ["-t", containerPid.ToString(CultureInfo.InvariantCulture), "-n", "cat", "/sys/class/net/eth0/iflink"],
+            cancellationToken);
+        if (exitCode != 0 || !int.TryParse(stdout.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var iflink) || iflink <= 0)
+        {
+            return null;
+        }
+
+        if (!Directory.Exists("/sys/class/net"))
+        {
+            return null;
+        }
+
+        foreach (var ifaceDir in Directory.EnumerateDirectories("/sys/class/net"))
+        {
+            var ifindexPath = Path.Combine(ifaceDir, "ifindex");
+            if (!File.Exists(ifindexPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                var idxText = (await File.ReadAllTextAsync(ifindexPath, cancellationToken)).Trim();
+                if (int.TryParse(idxText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx) && idx == iflink)
+                {
+                    return Path.GetFileName(ifaceDir);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunHostCommandAsync(
+        string fileName,
+        IReadOnlyList<string> args,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = fileName,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            foreach (var arg in args)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                return (-1, $"Failed to start {fileName}");
+            }
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+            await proc.WaitForExitAsync(cancellationToken);
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+            return (proc.ExitCode, proc.ExitCode == 0 ? stdout : stderr);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return (-1, ex.Message);
         }
     }
 

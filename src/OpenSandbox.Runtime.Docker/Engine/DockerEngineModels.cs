@@ -46,6 +46,9 @@ internal sealed class DockerContainerState
     [JsonPropertyName("Running")]
     public bool Running { get; set; }
 
+    [JsonPropertyName("Pid")]
+    public int Pid { get; set; }
+
     [JsonPropertyName("Paused")]
     public bool Paused { get; set; }
 
@@ -168,6 +171,9 @@ internal sealed class DockerExecInspectResponse
 
     [JsonPropertyName("Running")]
     public bool Running { get; set; }
+
+    [JsonPropertyName("Pid")]
+    public int Pid { get; set; }
 
     [JsonPropertyName("ExitCode")]
     public int? ExitCode { get; set; }

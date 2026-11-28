@@ -3,6 +3,12 @@ using OpenSandbox.Abstractions.Contracts;
 
 namespace OpenSandbox.Abstractions.Services;
 
+public sealed record SandboxThrottleResult(
+    int? BandwidthMbps,
+    bool AppliedOnHost,
+    string? InterfaceName,
+    string? Message);
+
 public interface ISandboxRuntime
 {
     Task<string> CreateAsync(SandboxRecord record, CancellationToken cancellationToken);
@@ -12,6 +18,12 @@ public interface ISandboxRuntime
     Task StopAsync(string containerName, int timeoutSeconds, CancellationToken cancellationToken);
     Task StartAsync(string containerName, CancellationToken cancellationToken);
     Task UpdateResourcesAsync(string containerName, SandboxResourceLimits limits, CancellationToken cancellationToken);
+    Task<SandboxThrottleResult?> ThrottleAsync(string containerName, int? bandwidthMbps, CancellationToken cancellationToken)
+        => Task.FromResult<SandboxThrottleResult?>(new SandboxThrottleResult(
+            bandwidthMbps is > 0 ? bandwidthMbps : null,
+            AppliedOnHost: false,
+            InterfaceName: null,
+            Message: "Throttling not implemented by this runtime."));
     Task RestartAsync(string containerName, CancellationToken cancellationToken);
     Task<SandboxSnapshotResult?> SnapshotAsync(string containerName, SandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task<SandboxRuntimeState?> InspectAsync(string containerName, CancellationToken cancellationToken);

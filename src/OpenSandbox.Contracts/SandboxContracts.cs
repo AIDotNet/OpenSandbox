@@ -80,6 +80,23 @@ public sealed class UpdateSandboxResourcesRequest
     public long? PidsLimit { get; set; }
 }
 
+public sealed class ThrottleSandboxRequest
+{
+    /// <summary>
+    /// Target egress bandwidth limit in Mbps. Null or &lt;= 0 removes throttling.
+    /// </summary>
+    public int? BandwidthMbps { get; set; }
+}
+
+public sealed class ThrottleSandboxResponse
+{
+    public string SandboxId { get; set; } = string.Empty;
+    public int? BandwidthMbps { get; set; }
+    public bool AppliedOnHost { get; set; }
+    public string? InterfaceName { get; set; }
+    public string? Message { get; set; }
+}
+
 public sealed class SandboxStatus
 {
     public string State { get; set; } = string.Empty;

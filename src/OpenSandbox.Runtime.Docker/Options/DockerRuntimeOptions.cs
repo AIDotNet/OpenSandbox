@@ -11,9 +11,9 @@ public sealed class DockerRuntimeOptions
     public string? Endpoint { get; set; }
 
     /// <summary>
-    /// Docker Engine REST API version prefix (e.g. v1.43).
+    /// Docker Engine REST API version prefix (e.g. v1.44).
     /// </summary>
-    public string ApiVersion { get; set; } = "v1.43";
+    public string ApiVersion { get; set; } = "v1.44";
 
     /// <summary>
     /// Name of the shared Docker network used by sandboxes created with networkPolicy.defaultAction = "Internal".

@@ -814,6 +814,30 @@ public sealed class OpenSandboxService(
         return target?.BaseUri;
     }
 
+    public async Task<ThrottleSandboxResponse?> ThrottleAsync(string id, int? bandwidthMbps, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        var result = await runtime.ThrottleAsync(record.ContainerName, bandwidthMbps, cancellationToken);
+        if (result == null)
+        {
+            return null;
+        }
+
+        return new ThrottleSandboxResponse
+        {
+            SandboxId = record.Id,
+            BandwidthMbps = result.BandwidthMbps,
+            AppliedOnHost = result.AppliedOnHost,
+            InterfaceName = result.InterfaceName,
+            Message = result.Message
+        };
+    }
+
     public async Task<SandboxLogsResponse?> GetLogsAsync(string id, int tail, CancellationToken cancellationToken)
     {
         var record = await GetActiveRecordAsync(id, cancellationToken);

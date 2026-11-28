@@ -375,6 +375,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                 try
                 {
                     Directory.Move(tempDir, dataDir);
+                    EnsureContainerWritableMode(dataDir);
                 }
                 catch
                 {
@@ -456,6 +457,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
         var dataDir = Path.Combine(containerDir, DataDirectoryName);
         var existed = Directory.Exists(dataDir);
         Directory.CreateDirectory(dataDir);
+        EnsureContainerWritableMode(dataDir);
 
         var now = DateTimeOffset.UtcNow;
         var meta = await ReadMetadataAsync(containerDir, cancellationToken);
@@ -924,6 +926,26 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
         => path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar)
             ? path
             : path + Path.DirectorySeparatorChar;
+
+    private static void EnsureContainerWritableMode(string dataDir)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        try
+        {
+            File.SetUnixFileMode(
+                dataDir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+        }
+        catch
+        {
+        }
+    }
 
     public void Dispose()
     {
