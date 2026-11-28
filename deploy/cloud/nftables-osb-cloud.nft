@@ -16,10 +16,10 @@ table inet opensandbox_cloud {
     set blocked_v4 {
         type ipv4_addr
         flags interval
+        auto-merge
         elements = {
             10.0.0.0/8,
             100.64.0.0/10,
-            100.100.100.200/32,
             127.0.0.0/8,
             169.254.0.0/16,
             172.16.0.0/12,
@@ -32,11 +32,11 @@ table inet opensandbox_cloud {
     set blocked_v6 {
         type ipv6_addr
         flags interval
+        auto-merge
         elements = {
             ::1/128,
             fc00::/7,
             fe80::/10,
-            fd00:ec2::254/128,
             ff00::/8
         }
     }

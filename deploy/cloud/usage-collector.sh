@@ -33,7 +33,7 @@ if [[ ! -f "${STATE_FILE}" ]]; then
 fi
 
 docker_api() {
-  curl -fsS --unix-socket "${DOCKER_SOCKET}" "http://localhost/v1.43$1"
+  curl -fsS --unix-socket "${DOCKER_SOCKET}" "http://localhost/v1.44$1"
 }
 
 PREV_STATE="$(cat "${STATE_FILE}")"

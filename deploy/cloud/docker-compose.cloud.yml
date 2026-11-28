@@ -17,38 +17,21 @@ services:
     networks:
       - osb-cp-net
 
-  minio:
-    image: minio/minio:latest
-    container_name: osb-cloud-minio
+  s3:
+    image: rustfs/rustfs:latest
+    container_name: osb-cloud-s3
     restart: unless-stopped
-    command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-opensandbox}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-change_me_minio_secret_key}
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-opensandbox}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-change_me_s3_secret_key}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
     ports:
-      - "${MINIO_API_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "${S3_API_PORT:-9000}:9000"
+      - "${S3_CONSOLE_PORT:-9001}:9001"
     volumes:
-      - cloud-minio-data:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
-    networks:
-      - osb-cp-net
-
-  minio-init:
-    image: minio/mc:latest
-    container_name: osb-cloud-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set local http://minio:9000 '${S3_ACCESS_KEY:-opensandbox}' '${S3_SECRET_KEY:-change_me_minio_secret_key}' &&
-      mc mb --ignore-existing local/${S3_BUCKET:-opensandbox-cloud-volumes}
-      "
+      - cloud-s3-data:/data
     networks:
       - osb-cp-net
 
@@ -144,11 +127,11 @@ services:
       ControlPlane__SchedulingStrategy: ${CONTROLPLANE_SCHEDULING_STRATEGY:-LeastAllocated}
       ControlPlane__IdleAutoStopInsteadOfPause: "true"
       ControlPlane__S3__Enabled: "true"
-      ControlPlane__S3__Endpoint: http://minio:9000
+      ControlPlane__S3__Endpoint: http://s3:9000
       ControlPlane__S3__Bucket: ${S3_BUCKET:-opensandbox-cloud-volumes}
       ControlPlane__S3__Region: ${S3_REGION:-us-east-1}
       ControlPlane__S3__AccessKeyId: ${S3_ACCESS_KEY:-opensandbox}
-      ControlPlane__S3__SecretAccessKey: ${S3_SECRET_KEY:-change_me_minio_secret_key}
+      ControlPlane__S3__SecretAccessKey: ${S3_SECRET_KEY:-change_me_s3_secret_key}
       ControlPlane__S3__UsePathStyle: "true"
       ControlPlane__S3__Prefix: volumes
       ControlPlane__S3__MasterEncryptionKeyBase64: ${S3_MASTER_ENCRYPTION_KEY_BASE64:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
@@ -169,7 +152,7 @@ networks:
 
 volumes:
   cloud-postgres-data:
-  cloud-minio-data:
+  cloud-s3-data:
   cloud-node1-data:
   cloud-node2-data:
   cloud-cp-keys:
