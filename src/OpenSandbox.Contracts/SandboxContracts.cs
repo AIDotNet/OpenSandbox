@@ -13,11 +13,20 @@ public sealed class ResourceLimits
 {
     public string? Cpu { get; set; }
     public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
+    public string? StorageSize { get; set; }
 }
 
 public sealed class HostVolume
 {
     public string Path { get; set; } = string.Empty;
+}
+
+public sealed class ManagedVolume
+{
+    public string Name { get; set; } = string.Empty;
+    public int? SizeGb { get; set; }
+    public string? S3SyncPolicy { get; set; }
 }
 
 public sealed class VolumeSpec
@@ -27,6 +36,7 @@ public sealed class VolumeSpec
     public bool? ReadOnly { get; set; }
     public string? SubPath { get; set; }
     public HostVolume? Host { get; set; }
+    public ManagedVolume? Managed { get; set; }
 }
 
 public sealed class NetworkRule
@@ -53,7 +63,21 @@ public sealed class CreateSandboxRequest
     public Dictionary<string, string>? Metadata { get; set; }
     public NetworkPolicy? NetworkPolicy { get; set; }
     public List<VolumeSpec>? Volumes { get; set; }
+    public string? Runtime { get; set; }
+    public string? RestartPolicy { get; set; }
     public Dictionary<string, object?>? Extensions { get; set; }
+}
+
+public sealed class StopSandboxRequest
+{
+    public int? TimeoutSeconds { get; set; }
+}
+
+public sealed class UpdateSandboxResourcesRequest
+{
+    public string? Cpu { get; set; }
+    public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
 }
 
 public sealed class SandboxStatus

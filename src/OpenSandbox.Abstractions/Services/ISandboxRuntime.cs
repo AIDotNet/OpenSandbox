@@ -9,6 +9,9 @@ public interface ISandboxRuntime
     Task DeleteAsync(string containerName, CancellationToken cancellationToken);
     Task PauseAsync(string containerName, CancellationToken cancellationToken);
     Task ResumeAsync(string containerName, CancellationToken cancellationToken);
+    Task StopAsync(string containerName, int timeoutSeconds, CancellationToken cancellationToken);
+    Task StartAsync(string containerName, CancellationToken cancellationToken);
+    Task UpdateResourcesAsync(string containerName, SandboxResourceLimits limits, CancellationToken cancellationToken);
     Task RestartAsync(string containerName, CancellationToken cancellationToken);
     Task<SandboxSnapshotResult?> SnapshotAsync(string containerName, SandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task<SandboxRuntimeState?> InspectAsync(string containerName, CancellationToken cancellationToken);

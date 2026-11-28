@@ -96,6 +96,11 @@ public static class SandboxEndpoints
         v1.MapPost("/sandboxes/{id}:pause", PauseAsync);
         v1.MapPost("/sandboxes/{id}/resume", ResumeAsync);
         v1.MapPost("/sandboxes/{id}:resume", ResumeAsync);
+        v1.MapPost("/sandboxes/{id}/stop", StopAsync);
+        v1.MapPost("/sandboxes/{id}:stop", StopAsync);
+        v1.MapPost("/sandboxes/{id}/start", StartAsync);
+        v1.MapPost("/sandboxes/{id}:start", StartAsync);
+        v1.MapPatch("/sandboxes/{id}/resources", UpdateResourcesAsync);
         v1.MapPost("/sandboxes/{id}/restart", RestartAsync);
         v1.MapPost("/sandboxes/{id}:restart", RestartAsync);
         v1.MapPost("/sandboxes/{id}/snapshot", SnapshotAsync);
@@ -121,6 +126,34 @@ public static class SandboxEndpoints
     private static async Task<IResult> ResumeAsync(string id, OpenSandboxService sandboxService, CancellationToken cancellationToken)
     {
         var result = await sandboxService.ResumeAsync(id, cancellationToken);
+        return result == null ? Results.NotFound() : Results.Ok(result);
+    }
+
+    private static async Task<IResult> StopAsync(string id, HttpContext httpContext, OpenSandboxService sandboxService, CancellationToken cancellationToken)
+    {
+        var timeoutSeconds = RequestQueryParser.ParseInt(httpContext.Request.Query["timeoutSeconds"].ToString(), 10);
+        if (httpContext.Request.ContentLength is > 0)
+        {
+            var body = await httpContext.Request.ReadFromJsonAsync<StopSandboxRequest>(cancellationToken);
+            if (body?.TimeoutSeconds is > 0)
+            {
+                timeoutSeconds = body.TimeoutSeconds.Value;
+            }
+        }
+
+        var result = await sandboxService.StopAsync(id, timeoutSeconds, cancellationToken);
+        return result == null ? Results.NotFound() : Results.Ok(result);
+    }
+
+    private static async Task<IResult> StartAsync(string id, OpenSandboxService sandboxService, CancellationToken cancellationToken)
+    {
+        var result = await sandboxService.StartAsync(id, cancellationToken);
+        return result == null ? Results.NotFound() : Results.Ok(result);
+    }
+
+    private static async Task<IResult> UpdateResourcesAsync(string id, UpdateSandboxResourcesRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken)
+    {
+        var result = await sandboxService.UpdateResourcesAsync(id, request, cancellationToken);
         return result == null ? Results.NotFound() : Results.Ok(result);
     }
 

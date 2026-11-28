@@ -403,6 +403,106 @@ public sealed class ControlPlaneEndToEndTests
         Assert.Equal(2, fakeGateway.DeleteCount);
     }
 
+    [Fact]
+    public async Task HibernationStopReleasesComputeCapacityAndStartEnforcesNodeCapacity()
+    {
+        var fakeGateway = new FakeNodeGateway();
+        using var upstreamProxyHandler = new StubProxyMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("ok") }));
+        await using var harness = await TestControlPlaneHarness.CreateAsync(fakeGateway, upstreamProxyHandler);
+        var client = harness.Client;
+
+        // Register a tight free-pool node that holds exactly 1x 2c4g machine (2000m / 4096Mi).
+        var node = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "free-node-1",
+            BaseUrl = "http://free-node-1.internal:5237",
+            ApiToken = "tok-free",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free" },
+            CapacityCpu = "2000m",
+            CapacityMemory = "4096Mi",
+            MaxSandboxes = 5
+        });
+        var nodeId = node.GetProperty("id").GetGuid();
+
+        var tenant = await PostAndReadJsonAsync(client, "/api/v1/tenants", AdminKey, new CreateTenantRequest
+        {
+            Slug = "cloud-free",
+            Name = "Cloud Free",
+            MaxConcurrentSandboxes = 2,
+            MaxTotalCpu = "4000m",
+            MaxTotalMemory = "8192Mi",
+            MaxSandboxCpu = "4000m",
+            MaxSandboxMemory = "8192Mi",
+            AllowNeverExpires = true
+        });
+        var tenantId = tenant.GetProperty("id").GetGuid();
+
+        // 1. Create first 2c4g instance -> fills node capacity completely.
+        var first = await PostAndReadJsonAsync(client, "/api/v1/instances", AdminKey, new CreateInstanceRequest
+        {
+            TenantId = tenantId,
+            Name = "cloud-a",
+            Image = "octopus-cloud-host:dev",
+            Cpu = "2000m",
+            Memory = "4096Mi",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" }
+        });
+        var firstId = first.GetProperty("id").GetGuid();
+
+        // 2. Stop (hibernate) first instance -> state becomes Stopped and node compute drops to 0.
+        var stoppedFirst = await PostAndReadJsonAsync(client, $"/api/v1/instances/{firstId}/stop", AdminKey, new { });
+        Assert.Equal("Stopped", stoppedFirst.GetProperty("state").GetString());
+        Assert.Equal(1, fakeGateway.StopCount);
+
+        var nodesAfterStop = await GetJsonAsync(client, "/api/v1/nodes", AdminKey);
+        var nodeSnapshot = nodesAfterStop.EnumerateArray().Single(n => n.GetProperty("id").GetGuid() == nodeId);
+        Assert.Equal("0m", nodeSnapshot.GetProperty("allocatedCpu").GetString());
+        Assert.Equal("0Gi", nodeSnapshot.GetProperty("allocatedMemory").GetString());
+        Assert.Equal(0, nodeSnapshot.GetProperty("activeSandboxes").GetInt32());
+
+        // 3. Create second 2c4g instance on the same node -> succeeds because stopped instance released compute!
+        var second = await PostAndReadJsonAsync(client, "/api/v1/instances", AdminKey, new CreateInstanceRequest
+        {
+            TenantId = tenantId,
+            Name = "cloud-b",
+            Image = "octopus-cloud-host:dev",
+            Cpu = "2000m",
+            Memory = "4096Mi",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" }
+        });
+        var secondId = second.GetProperty("id").GetGuid();
+
+        // 4. Attempting to wake first while second occupies the node must return 409 Conflict (InsufficientNodeCapacity).
+        using var wakeBlocked = await SendAsync(client, HttpMethod.Post, $"/api/v1/instances/{firstId}/start", AdminKey);
+        Assert.Equal(HttpStatusCode.Conflict, wakeBlocked.StatusCode);
+        var blockedText = await wakeBlocked.Content.ReadAsStringAsync();
+        Assert.Contains("InsufficientNodeCapacity", blockedText, StringComparison.Ordinal);
+
+        // 5. Stop second, then wake first -> succeeds and re-reserves capacity.
+        await PostAndReadJsonAsync(client, $"/api/v1/instances/{secondId}/stop", AdminKey, new { });
+        var wokeFirst = await PostAndReadJsonAsync(client, $"/api/v1/instances/{firstId}/start", AdminKey, new { });
+        Assert.Equal("Running", wokeFirst.GetProperty("state").GetString());
+        Assert.Equal(1, fakeGateway.StartCount);
+
+        // 6. Online resource update within node & tenant capacity updates instance and node ledger.
+        using var resizeResp = await SendJsonAsync(client, HttpMethod.Patch, $"/api/v1/instances/{firstId}/resources", AdminKey, new UpdateInstanceResourcesRequest
+        {
+            Cpu = "1000m",
+            Memory = "2048Mi"
+        });
+        Assert.Equal(HttpStatusCode.OK, resizeResp.StatusCode);
+        Assert.Equal(1, fakeGateway.UpdateResourcesCount);
+
+        var nodesAfterResize = await GetJsonAsync(client, "/api/v1/nodes", AdminKey);
+        var resizedNode = nodesAfterResize.EnumerateArray().Single(n => n.GetProperty("id").GetGuid() == nodeId);
+        Assert.Equal("1000m", resizedNode.GetProperty("allocatedCpu").GetString());
+        Assert.Equal("2Gi", resizedNode.GetProperty("allocatedMemory").GetString());
+    }
+
     private static string MintJwt(string secret, string username, string role, string tenantSlug)
     {
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
@@ -433,6 +533,250 @@ public sealed class ControlPlaneEndToEndTests
         var req = new HttpRequestMessage(method, path) { Content = JsonContent.Create(body) };
         req.Headers.Add("OPEN-SANDBOX-API-KEY", apiKey);
         return client.SendAsync(req);
+    }
+
+    [Fact]
+    public async Task FreePool_HibernateToS3_AndCrossNodeColdWake_WhenOriginalNodeFull()
+    {
+        var fakeGateway = new FakeNodeGateway();
+        using var proxyHandler = new StubProxyMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var masterKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+        await using var harness = await TestControlPlaneHarness.CreateAsync(
+            fakeGateway,
+            proxyHandler,
+            configureOptions: o =>
+            {
+                o.S3.Enabled = true;
+                o.S3.Endpoint = "http://s3.internal:9000";
+                o.S3.Bucket = "octopus-cloud";
+                o.S3.Region = "ap-east-1";
+                o.S3.AccessKeyId = "ak";
+                o.S3.SecretAccessKey = "sk";
+                o.S3.MasterEncryptionKeyBase64 = masterKey;
+                o.S3.HibernateToS3Pools = ["free"];
+            });
+        var client = harness.Client;
+
+        var node1 = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "node-free-1",
+            BaseUrl = "http://free-1.internal:5237",
+            ApiToken = "tok-1",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free" },
+            CapacityCpu = "2",
+            CapacityMemory = "4Gi",
+            MaxSandboxes = 1
+        });
+        var node1Id = node1.GetProperty("id").GetGuid();
+
+        var node2 = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "node-free-2",
+            BaseUrl = "http://free-2.internal:5237",
+            ApiToken = "tok-2",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free" },
+            CapacityCpu = "2",
+            CapacityMemory = "4Gi",
+            MaxSandboxes = 1
+        });
+        var node2Id = node2.GetProperty("id").GetGuid();
+
+        var tenant = await PostAndReadJsonAsync(client, "/api/v1/tenants", AdminKey, new CreateTenantRequest
+        {
+            Slug = "cloud-free",
+            Name = "Cloud Free",
+            MaxConcurrentSandboxes = 4,
+            MaxTotalCpu = "8",
+            MaxTotalMemory = "16Gi",
+            MaxSandboxCpu = "4",
+            MaxSandboxMemory = "8Gi",
+            AllowNeverExpires = true
+        });
+        var tenantId = tenant.GetProperty("id").GetGuid();
+        var devKey = (await PostAndReadJsonAsync(client, $"/api/v1/tenants/{tenantId}/api-keys", AdminKey, new CreateApiKeyRequest
+        {
+            Name = "cloud-svc",
+            Role = "Developer"
+        })).GetProperty("apiKey").GetString()!;
+
+        // 1. Create instance A on node-free-1 with managed volume and runtime security limits
+        var instA = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-user-a",
+            Slug = "octo-user-a",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "2000m",
+            Memory = "4Gi",
+            PidsLimit = 512,
+            StorageSize = "4G",
+            Runtime = "runsc",
+            RestartPolicy = "no",
+            Pool = "free",
+            ManagedVolumeSizeGb = 20,
+            ManagedVolumeMountPath = "/home/octo",
+            ManagedVolumeName = "octo-home-a",
+            NeverExpires = true,
+            NetworkPolicyAction = "Egress",
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" },
+            PreferredNodeId = node1Id,
+            Env = new Dictionary<string, string> { ["OCTOPUS_MACHINE_ID"] = "m-a" }
+        });
+        var instAId = instA.GetProperty("id").GetGuid();
+        Assert.Equal(node1Id, instA.GetProperty("nodeId").GetGuid());
+        Assert.Equal("octo-home-a", instA.GetProperty("volume").GetProperty("volumeName").GetString());
+
+        var firstCreate = fakeGateway.CreatedRequests[0].Request;
+        Assert.Equal("runsc", firstCreate.Runtime);
+        Assert.Equal("no", firstCreate.RestartPolicy);
+        Assert.Equal(512, firstCreate.ResourceLimits!.PidsLimit);
+        Assert.Equal("4G", firstCreate.ResourceLimits.StorageSize);
+        Assert.Single(firstCreate.Volumes!);
+        Assert.Equal("octo-home-a", firstCreate.Volumes![0].Managed!.Name);
+
+        // 2. Stop instance A -> pushes encrypted volume generation 1 to S3 & releases lease and compute
+        var stoppedA = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instAId}/stop", devKey, new { });
+        Assert.Equal("Stopped", stoppedA.GetProperty("state").GetString());
+        Assert.Equal(1, stoppedA.GetProperty("volume").GetProperty("generation").GetInt64());
+        Assert.Equal(1, stoppedA.GetProperty("volume").GetProperty("syncedGeneration").GetInt64());
+        Assert.Equal(JsonValueKind.Null, stoppedA.GetProperty("volume").GetProperty("leaseNodeId").ValueKind);
+        Assert.Equal("Cached", stoppedA.GetProperty("volume").GetProperty("state").GetString());
+        Assert.Single(fakeGateway.PushS3Calls);
+        Assert.Equal("http://free-1.internal:5237", fakeGateway.PushS3Calls[0].BaseUrl);
+        Assert.Equal("octo-home-a", fakeGateway.PushS3Calls[0].VolumeId);
+        Assert.False(string.IsNullOrWhiteSpace(fakeGateway.PushS3Calls[0].Request.EncryptionKeyBase64));
+
+        // 3. Occupy node-free-1 with another sandbox B
+        _ = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-user-b",
+            Slug = "octo-user-b",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "2000m",
+            Memory = "4Gi",
+            Pool = "free",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" },
+            PreferredNodeId = node1Id
+        });
+
+        // 4. Start instance A -> node-free-1 is full, so ControlPlane automatically cold-wakes A onto node-free-2 from S3!
+        var wokenA = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instAId}/start", devKey, new { });
+        Assert.Equal("Running", wokenA.GetProperty("state").GetString());
+        Assert.Equal("cold_woken_from_s3", wokenA.GetProperty("statusReason").GetString());
+        Assert.Equal(node2Id, wokenA.GetProperty("nodeId").GetGuid());
+        Assert.Equal("node-free-2", wokenA.GetProperty("nodeName").GetString());
+        Assert.Equal(node2Id, wokenA.GetProperty("volume").GetProperty("leaseNodeId").GetGuid());
+        Assert.Equal("Attached", wokenA.GetProperty("volume").GetProperty("state").GetString());
+
+        Assert.Single(fakeGateway.PullS3Calls);
+        Assert.Equal("http://free-2.internal:5237", fakeGateway.PullS3Calls[0].BaseUrl);
+        Assert.Equal(1, fakeGateway.PullS3Calls[0].Request.ExpectedGeneration);
+        Assert.Equal(fakeGateway.PushS3Calls[0].Request.EncryptionKeyBase64, fakeGateway.PullS3Calls[0].Request.EncryptionKeyBase64);
+
+        var coldWakeCreate = fakeGateway.CreatedRequests[^1];
+        Assert.Equal("http://free-2.internal:5237", coldWakeCreate.BaseUrl);
+        Assert.Equal("m-a", coldWakeCreate.Request.Env!["OCTOPUS_MACHINE_ID"]);
+        Assert.Equal("runsc", coldWakeCreate.Request.Runtime);
+        Assert.Equal(1, fakeGateway.DeleteCount); // old stopped container cleaned on node-free-1
+    }
+
+    [Fact]
+    public async Task PaidPool_UnhealthyNode_RefusesAutomaticSnapshotFallback_UnlessExplicitlyAllowed()
+    {
+        var fakeGateway = new FakeNodeGateway();
+        using var proxyHandler = new StubProxyMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+
+        await using var harness = await TestControlPlaneHarness.CreateAsync(
+            fakeGateway,
+            proxyHandler,
+            configureOptions: o =>
+            {
+                o.S3.Enabled = true;
+                o.S3.Endpoint = "http://s3.internal:9000";
+                o.S3.Bucket = "octopus-cloud";
+                o.S3.AccessKeyId = "ak";
+                o.S3.SecretAccessKey = "sk";
+                o.S3.HibernateToS3Pools = ["free", "paid"];
+            });
+        var client = harness.Client;
+
+        var node1 = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "node-paid-1",
+            BaseUrl = "http://paid-1.internal:5237",
+            ApiToken = "tok-1",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "paid" },
+            CapacityCpu = "8",
+            CapacityMemory = "16Gi",
+            MaxSandboxes = 4
+        });
+        var node1Id = node1.GetProperty("id").GetGuid();
+
+        var node2 = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "node-paid-2",
+            BaseUrl = "http://paid-2.internal:5237",
+            ApiToken = "tok-2",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "paid" },
+            CapacityCpu = "8",
+            CapacityMemory = "16Gi",
+            MaxSandboxes = 4
+        });
+        var node2Id = node2.GetProperty("id").GetGuid();
+
+        var tenant = await PostAndReadJsonAsync(client, "/api/v1/tenants", AdminKey, new CreateTenantRequest
+        {
+            Slug = "cloud-paid",
+            Name = "Cloud Paid",
+            AllowNeverExpires = true
+        });
+        var tenantId = tenant.GetProperty("id").GetGuid();
+        var devKey = (await PostAndReadJsonAsync(client, $"/api/v1/tenants/{tenantId}/api-keys", AdminKey, new CreateApiKeyRequest
+        {
+            Name = "paid-svc",
+            Role = "Developer"
+        })).GetProperty("apiKey").GetString()!;
+
+        var inst = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-pro-1",
+            Slug = "octo-pro-1",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "4000m",
+            Memory = "8Gi",
+            Pool = "paid",
+            ManagedVolumeSizeGb = 50,
+            ManagedVolumeMountPath = "/home/octo",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "paid" },
+            PreferredNodeId = node1Id
+        });
+        var instId = inst.GetProperty("id").GetGuid();
+
+        // Stop so an S3 snapshot exists, then simulate node-paid-1 going Unhealthy
+        _ = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instId}/stop", devKey, new { });
+        await harness.SetNodeHealthAsync(node1Id, Domain.NodeHealthStatus.Unhealthy);
+
+        // Default start must refuse automatic fallback to S3 snapshot -> 409 NodeUnavailable
+        using var blockedResp = await SendJsonAsync(client, HttpMethod.Post, $"/api/v1/instances/{instId}/start", devKey, new { });
+        Assert.Equal(HttpStatusCode.Conflict, blockedResp.StatusCode);
+        var blockedBody = await blockedResp.Content.ReadAsStringAsync();
+        Assert.Contains("NodeUnavailable", blockedBody, StringComparison.Ordinal);
+        Assert.Empty(fakeGateway.PullS3Calls);
+
+        // Explicit opt-in allowFallbackSnapshot=true recovers onto node-paid-2
+        var recovered = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instId}/start", devKey, new StartInstanceRequest
+        {
+            AllowFallbackSnapshot = true
+        });
+        Assert.Equal("Running", recovered.GetProperty("state").GetString());
+        Assert.Equal(node2Id, recovered.GetProperty("nodeId").GetGuid());
+        Assert.Single(fakeGateway.PullS3Calls);
     }
 
     private static async Task<JsonElement> PostAndReadJsonAsync(HttpClient client, string path, string apiKey, object body)
@@ -468,7 +812,8 @@ public sealed class ControlPlaneEndToEndTests
         public static async Task<TestControlPlaneHarness> CreateAsync(
             ISandboxNodeGateway gateway,
             HttpMessageHandler proxyHandler,
-            string? oidcJwtSecret = null)
+            string? oidcJwtSecret = null,
+            Action<ControlPlaneOptions>? configureOptions = null)
         {
             var connection = new SqliteConnection("DataSource=:memory:");
             await connection.OpenAsync();
@@ -493,6 +838,8 @@ public sealed class ControlPlaneEndToEndTests
                     o.Oidc.ValidIssuer = "https://sso.corp.internal";
                     o.Oidc.Audience = "opensandbox-cp";
                 }
+
+                configureOptions?.Invoke(o);
             });
 
             if (!string.IsNullOrWhiteSpace(oidcJwtSecret))
@@ -559,6 +906,15 @@ public sealed class ControlPlaneEndToEndTests
             await db.SaveChangesAsync();
         }
 
+        public async Task SetNodeHealthAsync(Guid nodeId, Domain.NodeHealthStatus healthStatus)
+        {
+            using var scope = _app.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var node = await db.Nodes.FirstAsync(x => x.Id == nodeId);
+            node.HealthStatus = healthStatus;
+            await db.SaveChangesAsync();
+        }
+
         public async Task RunLifecycleSweepAsync()
         {
             var svc = new InstanceLifecycleBackgroundService(
@@ -590,7 +946,14 @@ public sealed class ControlPlaneEndToEndTests
         public int DeleteCount { get; private set; }
         public int PauseCount { get; private set; }
         public int ResumeCount { get; private set; }
+        public int StopCount { get; private set; }
+        public int StartCount { get; private set; }
+        public int UpdateResourcesCount { get; private set; }
         public List<WriteFileRequest> WrittenFiles { get; } = [];
+        public List<(string BaseUrl, CreateSandboxRequest Request)> CreatedRequests { get; } = [];
+        public List<(string BaseUrl, string VolumeId, PushVolumeS3Request Request)> PushS3Calls { get; } = [];
+        public List<(string BaseUrl, string VolumeId, PullVolumeS3Request Request)> PullS3Calls { get; } = [];
+        public List<(string BaseUrl, string VolumeId)> DeletedVolumes { get; } = [];
 
         public Task<bool> PingAsync(string baseUrl, string apiToken, CancellationToken cancellationToken)
             => Task.FromResult(true);
@@ -598,6 +961,7 @@ public sealed class ControlPlaneEndToEndTests
         public Task<CreateSandboxResponse> CreateSandboxAsync(string baseUrl, string apiToken, CreateSandboxRequest request, CancellationToken cancellationToken)
         {
             CreateCount++;
+            CreatedRequests.Add((baseUrl, request));
             var id = $"sb-node-{Interlocked.Increment(ref _counter)}";
             return Task.FromResult(new CreateSandboxResponse
             {
@@ -641,6 +1005,24 @@ public sealed class ControlPlaneEndToEndTests
             return Task.FromResult<SandboxInfoResponse?>(new SandboxInfoResponse { Id = sandboxId, Status = new SandboxStatus { State = "Running" } });
         }
 
+        public Task<SandboxInfoResponse?> StopSandboxAsync(string baseUrl, string apiToken, string sandboxId, int timeoutSeconds, CancellationToken cancellationToken)
+        {
+            StopCount++;
+            return Task.FromResult<SandboxInfoResponse?>(new SandboxInfoResponse { Id = sandboxId, Status = new SandboxStatus { State = "Stopped", Reason = "stopped" } });
+        }
+
+        public Task<SandboxInfoResponse?> StartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)
+        {
+            StartCount++;
+            return Task.FromResult<SandboxInfoResponse?>(new SandboxInfoResponse { Id = sandboxId, Status = new SandboxStatus { State = "Running", Reason = "running" } });
+        }
+
+        public Task<SandboxInfoResponse?> UpdateSandboxResourcesAsync(string baseUrl, string apiToken, string sandboxId, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken)
+        {
+            UpdateResourcesCount++;
+            return Task.FromResult<SandboxInfoResponse?>(new SandboxInfoResponse { Id = sandboxId, Status = new SandboxStatus { State = "Running" } });
+        }
+
         public Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)
             => Task.FromResult<SandboxInfoResponse?>(new SandboxInfoResponse { Id = sandboxId, Status = new SandboxStatus { State = "Running" } });
 
@@ -678,5 +1060,48 @@ public sealed class ControlPlaneEndToEndTests
 
         public Task BridgeWebSocketAsync(WebSocket upstream, WebSocket clientSocket, CancellationToken cancellationToken)
             => throw new NotSupportedException();
+
+        public Task<VolumeInfoResponse> EnsureVolumeAsync(string baseUrl, string apiToken, CreateVolumeRequest request, CancellationToken cancellationToken)
+            => Task.FromResult(new VolumeInfoResponse { VolumeId = request.VolumeId, SizeGb = request.SizeGb ?? 20, HostPath = $"/var/lib/osb/{request.VolumeId}" });
+
+        public Task<VolumeInfoResponse?> ResizeVolumeAsync(string baseUrl, string apiToken, string volumeId, ResizeVolumeRequest request, CancellationToken cancellationToken)
+            => Task.FromResult<VolumeInfoResponse?>(new VolumeInfoResponse { VolumeId = volumeId, SizeGb = request.SizeGb, HostPath = $"/var/lib/osb/{volumeId}" });
+
+        public Task DeleteVolumeAsync(string baseUrl, string apiToken, string volumeId, CancellationToken cancellationToken)
+        {
+            DeletedVolumes.Add((baseUrl, volumeId));
+            return Task.CompletedTask;
+        }
+
+        public Task<PushVolumeS3Response> PushVolumeS3Async(string baseUrl, string apiToken, string volumeId, PushVolumeS3Request request, CancellationToken cancellationToken)
+        {
+            PushS3Calls.Add((baseUrl, volumeId, request));
+            return Task.FromResult(new PushVolumeS3Response
+            {
+                VolumeId = volumeId,
+                Generation = request.NextGeneration,
+                SnapshotKey = $"volumes/{volumeId}/generations/{request.NextGeneration:D10}.tar.gz.enc",
+                Sha256 = "deadbeef",
+                FileCount = 12,
+                ArchiveBytes = 4096,
+                Encrypted = !string.IsNullOrWhiteSpace(request.EncryptionKeyBase64),
+                SyncedAt = DateTimeOffset.UtcNow
+            });
+        }
+
+        public Task<PullVolumeS3Response> PullVolumeS3Async(string baseUrl, string apiToken, string volumeId, PullVolumeS3Request request, CancellationToken cancellationToken)
+        {
+            PullS3Calls.Add((baseUrl, volumeId, request));
+            return Task.FromResult(new PullVolumeS3Response
+            {
+                VolumeId = volumeId,
+                Generation = request.ExpectedGeneration,
+                SnapshotKey = request.SnapshotKey ?? $"volumes/{volumeId}/generations/{request.ExpectedGeneration:D10}.tar.gz.enc",
+                Sha256 = request.ExpectedSha256 ?? "deadbeef",
+                FileCount = 12,
+                RestoredBytes = 4096,
+                RestoredAt = DateTimeOffset.UtcNow
+            });
+        }
     }
 }

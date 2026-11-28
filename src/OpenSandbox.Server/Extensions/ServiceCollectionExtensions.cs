@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using OpenSandbox.Abstractions.Services;
 using OpenSandbox.Runtime.Docker;
 using OpenSandbox.Runtime.Docker.Options;
+using OpenSandbox.Runtime.Docker.Storage;
 using OpenSandbox.Server.Options;
 using OpenSandbox.Server.Proxy;
 using OpenSandbox.Server.Services;
@@ -21,6 +22,7 @@ public static class ServiceCollectionExtensions
         services.Configure<FileSystemStoreOptions>(configuration.GetSection(FileSystemStoreOptions.SectionName));
 
         services.AddSingleton<ISandboxStore, FileSystemSandboxStore>();
+        services.AddSingleton<IManagedVolumeManager, LocalManagedVolumeManager>();
         services.AddSingleton<ISandboxRuntime, DockerSandboxRuntime>();
         services.AddSingleton<SignedProxyUrlService>();
         services.AddSingleton<OpenSandboxService>();

@@ -61,6 +61,14 @@ public sealed class OpenSandboxClientTests
         var copied = await client.CopyPathAsync("sb-1", new CopySandboxPathRequest { SourcePath = "/b", DestinationPath = "/c" });
         var paused = await client.PauseSandboxAsync("sb-1");
         var resumed = await client.ResumeSandboxAsync("sb-1");
+        var stopped = await client.StopSandboxAsync("sb-1", 15);
+        var started = await client.StartSandboxAsync("sb-1");
+        var resized = await client.UpdateSandboxResourcesAsync("sb-1", new UpdateSandboxResourcesRequest
+        {
+            Cpu = "2000m",
+            Memory = "4096Mi",
+            PidsLimit = 512
+        });
         var restarted = await client.RestartSandboxAsync("sb-1");
         var snapshot = await client.CreateSnapshotAsync("sb-1", new CreateSandboxSnapshotRequest { Repository = "demo/snap", Tag = "v1" });
         var renewed = await client.RenewSandboxExpirationAsync("sb-1", DateTimeOffset.UtcNow.AddMinutes(30));
@@ -87,6 +95,9 @@ public sealed class OpenSandboxClientTests
         Assert.True(copied);
         Assert.Equal("Paused", paused?.Status?.State);
         Assert.Equal("Running", resumed?.Status?.State);
+        Assert.Equal("Stopped", stopped?.Status?.State);
+        Assert.Equal("Running", started?.Status?.State);
+        Assert.Equal("Running", resized?.Status?.State);
         Assert.Equal("Running", restarted?.Status?.State);
         Assert.Equal("demo/snap:v1", snapshot?.ImageUri);
         Assert.NotNull(renewed?.ExpiresAt);
@@ -270,6 +281,21 @@ public sealed class OpenSandboxClientTests
             Status = new SandboxStatus { State = "Paused" }
         }));
         app.MapPost("/v1/sandboxes/{id}/resume", (string id) => Results.Ok(new Sandbox
+        {
+            Id = id,
+            Status = new SandboxStatus { State = "Running" }
+        }));
+        app.MapPost("/v1/sandboxes/{id}/stop", (string id) => Results.Ok(new Sandbox
+        {
+            Id = id,
+            Status = new SandboxStatus { State = "Stopped" }
+        }));
+        app.MapPost("/v1/sandboxes/{id}/start", (string id) => Results.Ok(new Sandbox
+        {
+            Id = id,
+            Status = new SandboxStatus { State = "Running" }
+        }));
+        app.MapPatch("/v1/sandboxes/{id}/resources", (string id) => Results.Ok(new Sandbox
         {
             Id = id,
             Status = new SandboxStatus { State = "Running" }

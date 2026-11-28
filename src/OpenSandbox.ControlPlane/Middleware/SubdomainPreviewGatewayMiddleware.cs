@@ -92,8 +92,10 @@ public sealed class SubdomainPreviewGatewayMiddleware(RequestDelegate next)
             ? string.Empty
             : secretProtection.UnprotectNodeToken(route.NodeApiTokenCipherText);
 
-        // Auto-wake idle-paused instances on incoming preview traffic and record activity.
-        var trackedInstance = await dbContext.Instances.FirstOrDefaultAsync(x => x.Id == route.InstanceId, httpContext.RequestAborted);
+        // Auto-wake idle-paused or hibernated (Stopped) instances on incoming preview traffic and record activity.
+        var trackedInstance = await dbContext.Instances
+            .Include(static x => x.Node)
+            .FirstOrDefaultAsync(x => x.Id == route.InstanceId, httpContext.RequestAborted);
         if (trackedInstance != null)
         {
             if (optionsAccessor.Value.Preview.AutoWakePausedInstances
@@ -104,6 +106,38 @@ public sealed class SubdomainPreviewGatewayMiddleware(RequestDelegate next)
                 trackedInstance.StatusReason = "auto_woke";
                 trackedInstance.StatusMessage = null;
                 trackedInstance.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+            else if (optionsAccessor.Value.Preview.AutoWakePausedInstances
+                && string.Equals(trackedInstance.State, SandboxStateNames.Stopped, StringComparison.OrdinalIgnoreCase))
+            {
+                var node = trackedInstance.Node;
+                if (node == null
+                    || node.HealthStatus == NodeHealthStatus.Unhealthy
+                    || node.ActiveSandboxes >= node.MaxSandboxes
+                    || (node.CapacityCpuMillis - node.AllocatedCpuMillis) < trackedInstance.CpuMillis
+                    || (node.CapacityMemoryMiB - node.AllocatedMemoryMiB) < trackedInstance.MemoryMiB)
+                {
+                    httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                    await httpContext.Response.WriteAsJsonAsync(new
+                    {
+                        error = new
+                        {
+                            code = "InsufficientNodeCapacity",
+                            message = "Hosting node does not currently have enough capacity to wake this hibernated sandbox."
+                        }
+                    });
+                    return;
+                }
+
+                var started = await nodeGateway.StartSandboxAsync(route.NodeBaseUrl, nodeApiToken, route.SandboxId, httpContext.RequestAborted);
+                trackedInstance.State = started?.Status?.State ?? SandboxStateNames.Running;
+                trackedInstance.StatusReason = "auto_woke";
+                trackedInstance.StatusMessage = null;
+                trackedInstance.UpdatedAt = DateTimeOffset.UtcNow;
+
+                node.ActiveSandboxes += 1;
+                node.AllocatedCpuMillis += trackedInstance.CpuMillis;
+                node.AllocatedMemoryMiB += trackedInstance.MemoryMiB;
             }
 
             trackedInstance.LastActivityAt = DateTimeOffset.UtcNow;

@@ -40,6 +40,12 @@ public sealed class ControlPlaneOptions
     /// </summary>
     public int LifecycleSweepIntervalSeconds { get; set; } = 30;
     public bool EnableLifecycleSweep { get; set; } = true;
+
+    /// <summary>
+    /// When true, idle instances are hibernated via container stop (releasing node CPU/memory reservations)
+    /// rather than docker pause (which keeps memory resident).
+    /// </summary>
+    public bool IdleAutoStopInsteadOfPause { get; set; }
     public int WarmPoolReconcileIntervalSeconds { get; set; } = 20;
     public bool EnableWarmPoolReconcile { get; set; } = true;
 
@@ -50,6 +56,30 @@ public sealed class ControlPlaneOptions
 
     public PreviewGatewayOptions Preview { get; set; } = new();
     public OidcAuthOptions Oidc { get; set; } = new();
+    public S3StorageOptions S3 { get; set; } = new();
+}
+
+public sealed class S3StorageOptions
+{
+    public bool Enabled { get; set; }
+    public string Endpoint { get; set; } = string.Empty;
+    public string Bucket { get; set; } = string.Empty;
+    public string Region { get; set; } = "us-east-1";
+    public string AccessKeyId { get; set; } = string.Empty;
+    public string SecretAccessKey { get; set; } = string.Empty;
+    public string? SessionToken { get; set; }
+    public bool UsePathStyle { get; set; } = true;
+    public string Prefix { get; set; } = "volumes";
+
+    /// <summary>
+    /// Optional 32-byte Base64 master key used to derive per-volume AES-256-GCM encryption keys via HKDF-SHA256.
+    /// </summary>
+    public string? MasterEncryptionKeyBase64 { get; set; }
+
+    /// <summary>
+    /// Pools that automatically push managed volumes to S3 on stop and allow cross-node cold wake on start.
+    /// </summary>
+    public List<string> HibernateToS3Pools { get; set; } = ["free"];
 }
 
 public sealed class PreviewGatewayOptions

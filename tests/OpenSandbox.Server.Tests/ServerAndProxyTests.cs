@@ -228,6 +228,63 @@ public sealed class ServerAndProxyTests
         Assert.Equal(0, fakeRuntime.InspectCallCount);
     }
 
+    [Fact]
+    public async Task StopStartAndPatchResourcesEndpoints_WorkEndToEnd()
+    {
+        var fakeRuntime = new FakeSandboxRuntime();
+        await using var app = await CreateTestServerAsync(fakeRuntime);
+        using var client = app.GetTestClient();
+
+        using var createReq = new HttpRequestMessage(HttpMethod.Post, "/v1/sandboxes")
+        {
+            Content = JsonContent.Create(new CreateSandboxRequest
+            {
+                Image = new ImageSpec { Uri = "ubuntu:24.04" },
+                NeverExpires = true,
+                ResourceLimits = new ResourceLimits { Cpu = "2000m", Memory = "4Gi", PidsLimit = 1024, StorageSize = "3G" },
+                NetworkPolicy = new NetworkPolicy { DefaultAction = "Egress" },
+                Runtime = "runsc",
+                RestartPolicy = "no"
+            })
+        };
+        createReq.Headers.Add("OPEN-SANDBOX-API-KEY", "test-secret");
+        using var createResp = await client.SendAsync(createReq);
+        Assert.Equal(HttpStatusCode.OK, createResp.StatusCode);
+        var created = await createResp.Content.ReadFromJsonAsync<CreateSandboxResponse>();
+        Assert.NotNull(created);
+
+        // Stop (hibernate)
+        using var stopReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/sandboxes/{created!.Id}/stop")
+        {
+            Content = JsonContent.Create(new StopSandboxRequest { TimeoutSeconds = 10 })
+        };
+        stopReq.Headers.Add("OPEN-SANDBOX-API-KEY", "test-secret");
+        using var stopResp = await client.SendAsync(stopReq);
+        Assert.Equal(HttpStatusCode.OK, stopResp.StatusCode);
+        var stopped = await stopResp.Content.ReadFromJsonAsync<SandboxInfoResponse>();
+        Assert.Equal(SandboxStateNames.Stopped, stopped?.Status?.State);
+
+        // Start (wake)
+        using var startReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/sandboxes/{created.Id}/start");
+        startReq.Headers.Add("OPEN-SANDBOX-API-KEY", "test-secret");
+        using var startResp = await client.SendAsync(startReq);
+        Assert.Equal(HttpStatusCode.OK, startResp.StatusCode);
+        var started = await startResp.Content.ReadFromJsonAsync<SandboxInfoResponse>();
+        Assert.Equal(SandboxStateNames.Running, started?.Status?.State);
+
+        // Online resource update
+        using var patchReq = new HttpRequestMessage(HttpMethod.Patch, $"/v1/sandboxes/{created.Id}/resources")
+        {
+            Content = JsonContent.Create(new UpdateSandboxResourcesRequest { Cpu = "4000m", Memory = "8Gi", PidsLimit = 2048 })
+        };
+        patchReq.Headers.Add("OPEN-SANDBOX-API-KEY", "test-secret");
+        using var patchResp = await client.SendAsync(patchReq);
+        Assert.Equal(HttpStatusCode.OK, patchResp.StatusCode);
+        Assert.Equal("4000m", fakeRuntime.LastUpdatedLimits?.Cpu);
+        Assert.Equal("8Gi", fakeRuntime.LastUpdatedLimits?.Memory);
+        Assert.Equal(2048, fakeRuntime.LastUpdatedLimits?.PidsLimit);
+    }
+
     private static async Task<WebApplication> CreateTestServerAsync(ISandboxRuntime runtime, string? subdomainBaseDomain = null)
     {
         var builder = WebApplication.CreateBuilder();
@@ -302,6 +359,22 @@ public sealed class ServerAndProxyTests
         public Task DeleteAsync(string containerName, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task PauseAsync(string containerName, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task ResumeAsync(string containerName, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task StopAsync(string containerName, int timeoutSeconds, CancellationToken cancellationToken)
+        {
+            State = SandboxStateNames.Stopped;
+            return Task.CompletedTask;
+        }
+        public Task StartAsync(string containerName, CancellationToken cancellationToken)
+        {
+            State = SandboxStateNames.Running;
+            return Task.CompletedTask;
+        }
+        public SandboxResourceLimits? LastUpdatedLimits { get; private set; }
+        public Task UpdateResourcesAsync(string containerName, SandboxResourceLimits limits, CancellationToken cancellationToken)
+        {
+            LastUpdatedLimits = limits;
+            return Task.CompletedTask;
+        }
         public Task RestartAsync(string containerName, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<SandboxSnapshotResult?> SnapshotAsync(string containerName, SandboxSnapshotRequest request, CancellationToken cancellationToken)
             => Task.FromResult<SandboxSnapshotResult?>(new SandboxSnapshotResult { ImageId = "sha256:test", ImageUri = $"{request.Repository}:{request.Tag}" });

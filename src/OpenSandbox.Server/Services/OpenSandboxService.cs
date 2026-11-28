@@ -143,8 +143,12 @@ public sealed class OpenSandboxService(
                 : new SandboxResourceLimits
                 {
                     Cpu = request.ResourceLimits.Cpu,
-                    Memory = request.ResourceLimits.Memory
+                    Memory = request.ResourceLimits.Memory,
+                    PidsLimit = request.ResourceLimits.PidsLimit,
+                    StorageSize = request.ResourceLimits.StorageSize
                 },
+            Runtime = string.IsNullOrWhiteSpace(request.Runtime) ? null : request.Runtime.Trim(),
+            RestartPolicy = string.IsNullOrWhiteSpace(request.RestartPolicy) ? null : request.RestartPolicy.Trim(),
             TimeoutSeconds = timeoutSeconds,
             NeverExpires = neverExpires,
             CreatedAt = createdAt,
@@ -593,6 +597,75 @@ public sealed class OpenSandboxService(
         return ToInfoResponse(record);
     }
 
+    public async Task<SandboxInfoResponse?> StopAsync(string id, int timeoutSeconds, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        var effectiveTimeout = timeoutSeconds > 0 ? timeoutSeconds : 10;
+        await runtime.StopAsync(record.ContainerName, effectiveTimeout, cancellationToken);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        return ToInfoResponse(record);
+    }
+
+    public async Task<SandboxInfoResponse?> StartAsync(string id, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        await runtime.StartAsync(record.ContainerName, cancellationToken);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        return ToInfoResponse(record);
+    }
+
+    public async Task<SandboxInfoResponse?> UpdateResourcesAsync(string id, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken)
+    {
+        if (request == null)
+        {
+            throw new SandboxValidationException("Resource limits payload is required.");
+        }
+
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        var limits = new SandboxResourceLimits
+        {
+            Cpu = request.Cpu,
+            Memory = request.Memory,
+            PidsLimit = request.PidsLimit
+        };
+
+        await runtime.UpdateResourcesAsync(record.ContainerName, limits, cancellationToken);
+        record.ResourceLimits ??= new SandboxResourceLimits();
+        if (!string.IsNullOrWhiteSpace(request.Cpu))
+        {
+            record.ResourceLimits.Cpu = request.Cpu.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Memory))
+        {
+            record.ResourceLimits.Memory = request.Memory.Trim();
+        }
+
+        if (request.PidsLimit is > 0)
+        {
+            record.ResourceLimits.PidsLimit = request.PidsLimit;
+        }
+
+        await store.UpsertAsync(record, cancellationToken);
+        await RefreshRecordAsync(record, cancellationToken, saveIfChanged: true);
+        return ToInfoResponse(record);
+    }
+
     public async Task<SandboxInfoResponse?> RestartAsync(string id, CancellationToken cancellationToken)
     {
         var record = await GetActiveRecordAsync(id, cancellationToken);
@@ -872,6 +945,12 @@ public sealed class OpenSandboxService(
             Host = volume.Host == null ? null : new SandboxHostVolume
             {
                 Path = volume.Host.Path
+            },
+            Managed = volume.Managed == null ? null : new SandboxManagedVolume
+            {
+                Name = volume.Managed.Name,
+                SizeGb = volume.Managed.SizeGb,
+                S3SyncPolicy = volume.Managed.S3SyncPolicy
             }
         };
     }

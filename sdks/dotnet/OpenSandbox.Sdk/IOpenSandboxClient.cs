@@ -27,6 +27,9 @@ public interface IOpenSandboxClient
     Task<bool> DeletePathAsync(string sandboxId, string path, bool recursive = false, CancellationToken cancellationToken = default);
     Task<Sandbox?> PauseSandboxAsync(string sandboxId, CancellationToken cancellationToken = default);
     Task<Sandbox?> ResumeSandboxAsync(string sandboxId, CancellationToken cancellationToken = default);
+    Task<Sandbox?> StopSandboxAsync(string sandboxId, int timeoutSeconds = 10, CancellationToken cancellationToken = default);
+    Task<Sandbox?> StartSandboxAsync(string sandboxId, CancellationToken cancellationToken = default);
+    Task<Sandbox?> UpdateSandboxResourcesAsync(string sandboxId, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken = default);
     Task<Sandbox?> RestartSandboxAsync(string sandboxId, CancellationToken cancellationToken = default);
     Task<SandboxSnapshotResult?> CreateSnapshotAsync(string sandboxId, CreateSandboxSnapshotRequest request, CancellationToken cancellationToken = default);
     Task<RenewSandboxExpirationResult?> RenewSandboxExpirationAsync(string sandboxId, DateTimeOffset expiresAt, CancellationToken cancellationToken = default);

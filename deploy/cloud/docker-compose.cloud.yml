@@ -1,0 +1,175 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: osb-cloud-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-opensandbox}
+      POSTGRES_USER: ${POSTGRES_USER:-opensandbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+    volumes:
+      - cloud-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - osb-cp-net
+
+  minio:
+    image: minio/minio:latest
+    container_name: osb-cloud-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-opensandbox}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-change_me_minio_secret_key}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - cloud-minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - osb-cp-net
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: osb-cloud-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 '${S3_ACCESS_KEY:-opensandbox}' '${S3_SECRET_KEY:-change_me_minio_secret_key}' &&
+      mc mb --ignore-existing local/${S3_BUCKET:-opensandbox-cloud-volumes}
+      "
+    networks:
+      - osb-cp-net
+
+  opensandbox-node-1:
+    build:
+      context: ../..
+      dockerfile: src/OpenSandbox.Server/Dockerfile
+      args:
+        DOTNET_VERSION: ${DOTNET_VERSION:-11.0}
+    container_name: osb-cloud-node-1
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      OpenSandbox__Tokens__0: ${NODE1_API_KEY:-change_me_node1_key}
+      OpenSandbox__Proxy__SignedUrlSecret: ${SANDBOX_PROXY_SIGNING_SECRET:-change_me_proxy_signing_secret}
+      DockerRuntime__EgressNetworkName: ${DOCKER_EGRESS_NETWORK:-osb-cloud}
+      DockerRuntime__Security__DropAllCapabilities: "true"
+      DockerRuntime__Security__NoNewPrivileges: "true"
+      DockerRuntime__Security__PidsLimit: "512"
+      DockerRuntime__Security__DisableSwap: "true"
+      DockerRuntime__Security__BlockCloudMetadata: "true"
+      DockerRuntime__Security__Runtime: ${DOCKER_DEFAULT_RUNTIME:-}
+      DockerRuntime__Volumes__RootPath: ${NODE1_VOLUMES_HOST_PATH:-/var/lib/opensandbox/volumes-node-1}
+      DockerRuntime__Volumes__EnableXfsQuota: ${DOCKER_ENABLE_XFS_QUOTA:-false}
+      DockerRuntime__Volumes__RequireXfsQuota: ${DOCKER_REQUIRE_XFS_QUOTA:-false}
+      FileSystemStore__StorePath: /app/data/sandboxes.json
+    ports:
+      - "${NODE1_PORT:-5237}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - cloud-node1-data:/app/data
+      - ${NODE1_VOLUMES_HOST_PATH:-/var/lib/opensandbox/volumes-node-1}:${NODE1_VOLUMES_HOST_PATH:-/var/lib/opensandbox/volumes-node-1}
+    networks:
+      - osb-cp-net
+
+  opensandbox-node-2:
+    build:
+      context: ../..
+      dockerfile: src/OpenSandbox.Server/Dockerfile
+      args:
+        DOTNET_VERSION: ${DOTNET_VERSION:-11.0}
+    container_name: osb-cloud-node-2
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      OpenSandbox__Tokens__0: ${NODE2_API_KEY:-change_me_node2_key}
+      OpenSandbox__Proxy__SignedUrlSecret: ${SANDBOX_PROXY_SIGNING_SECRET:-change_me_proxy_signing_secret}
+      DockerRuntime__EgressNetworkName: ${DOCKER_EGRESS_NETWORK:-osb-cloud}
+      DockerRuntime__Security__DropAllCapabilities: "true"
+      DockerRuntime__Security__NoNewPrivileges: "true"
+      DockerRuntime__Security__PidsLimit: "512"
+      DockerRuntime__Security__DisableSwap: "true"
+      DockerRuntime__Security__BlockCloudMetadata: "true"
+      DockerRuntime__Security__Runtime: ${DOCKER_DEFAULT_RUNTIME:-}
+      DockerRuntime__Volumes__RootPath: ${NODE2_VOLUMES_HOST_PATH:-/var/lib/opensandbox/volumes-node-2}
+      DockerRuntime__Volumes__EnableXfsQuota: ${DOCKER_ENABLE_XFS_QUOTA:-false}
+      DockerRuntime__Volumes__RequireXfsQuota: ${DOCKER_REQUIRE_XFS_QUOTA:-false}
+      FileSystemStore__StorePath: /app/data/sandboxes.json
+    ports:
+      - "${NODE2_PORT:-5238}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - cloud-node2-data:/app/data
+      - ${NODE2_VOLUMES_HOST_PATH:-/var/lib/opensandbox/volumes-node-2}:${NODE2_VOLUMES_HOST_PATH:-/var/lib/opensandbox/volumes-node-2}
+    networks:
+      - osb-cp-net
+
+  opensandbox-controlplane:
+    build:
+      context: ../..
+      dockerfile: src/OpenSandbox.ControlPlane/Dockerfile
+      args:
+        DOTNET_VERSION: ${DOTNET_VERSION:-11.0}
+    container_name: osb-cloud-controlplane
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      opensandbox-node-1:
+        condition: service_started
+      opensandbox-node-2:
+        condition: service_started
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      ASPNETCORE_URLS: http://+:8080
+      ControlPlane__DatabaseProvider: PostgreSQL
+      ControlPlane__ConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-opensandbox};Username=${POSTGRES_USER:-opensandbox};Password=${POSTGRES_PASSWORD:-change_me_postgres_password}
+      ControlPlane__BootstrapAdminApiKey: ${CONTROLPLANE_BOOTSTRAP_ADMIN_KEY:-osp_admin_change_me_key}
+      ControlPlane__SchedulingStrategy: ${CONTROLPLANE_SCHEDULING_STRATEGY:-LeastAllocated}
+      ControlPlane__IdleAutoStopInsteadOfPause: "true"
+      ControlPlane__S3__Enabled: "true"
+      ControlPlane__S3__Endpoint: http://minio:9000
+      ControlPlane__S3__Bucket: ${S3_BUCKET:-opensandbox-cloud-volumes}
+      ControlPlane__S3__Region: ${S3_REGION:-us-east-1}
+      ControlPlane__S3__AccessKeyId: ${S3_ACCESS_KEY:-opensandbox}
+      ControlPlane__S3__SecretAccessKey: ${S3_SECRET_KEY:-change_me_minio_secret_key}
+      ControlPlane__S3__UsePathStyle: "true"
+      ControlPlane__S3__Prefix: volumes
+      ControlPlane__S3__MasterEncryptionKeyBase64: ${S3_MASTER_ENCRYPTION_KEY_BASE64:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      ControlPlane__S3__HibernateToS3Pools__0: free
+      ControlPlane__Preview__BaseDomain: ${CONTROLPLANE_PREVIEW_BASE_DOMAIN:-sandbox.local}
+      ControlPlane__Preview__Scheme: ${CONTROLPLANE_PREVIEW_SCHEME:-http}
+      ControlPlane__Preview__SigningSecret: ${CONTROLPLANE_PREVIEW_SIGNING_SECRET:-change_me_cp_preview_secret}
+    ports:
+      - "${CONTROLPLANE_PORT:-5290}:8080"
+    volumes:
+      - cloud-cp-keys:/app/data/keys
+    networks:
+      - osb-cp-net
+
+networks:
+  osb-cp-net:
+    driver: bridge
+
+volumes:
+  cloud-postgres-data:
+  cloud-minio-data:
+  cloud-node1-data:
+  cloud-node2-data:
+  cloud-cp-keys:

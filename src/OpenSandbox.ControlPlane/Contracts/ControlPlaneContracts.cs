@@ -133,6 +133,14 @@ public sealed class CreateInstanceRequest
     public List<string>? Entrypoint { get; set; }
     public string? Cpu { get; set; }
     public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
+    public string? StorageSize { get; set; }
+    public string? Runtime { get; set; }
+    public string? RestartPolicy { get; set; }
+    public string? Pool { get; set; }
+    public int? ManagedVolumeSizeGb { get; set; }
+    public string? ManagedVolumeMountPath { get; set; }
+    public string? ManagedVolumeName { get; set; }
     public int? TimeoutSeconds { get; set; }
     public bool? NeverExpires { get; set; }
     public string? NetworkPolicyAction { get; set; }
@@ -142,6 +150,26 @@ public sealed class CreateInstanceRequest
     public Dictionary<string, string>? NodeSelector { get; set; }
     public string? PreferredRegion { get; set; }
     public Guid? PreferredNodeId { get; set; }
+}
+
+public sealed class StartInstanceRequest
+{
+    /// <summary>
+    /// Paid-pool opt-in allowing cold recovery from the last synced S3 snapshot when the original node is unavailable.
+    /// </summary>
+    public bool AllowFallbackSnapshot { get; set; }
+
+    /// <summary>
+    /// Optional environment variable overrides applied when recreating the container on a different node.
+    /// </summary>
+    public Dictionary<string, string>? EnvOverrides { get; set; }
+}
+
+public sealed class UpdateInstanceResourcesRequest
+{
+    public string? Cpu { get; set; }
+    public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
 }
 
 public sealed class CreateWarmPoolRequest

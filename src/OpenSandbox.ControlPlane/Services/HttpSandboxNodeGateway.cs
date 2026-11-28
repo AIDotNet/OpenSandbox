@@ -19,6 +19,9 @@ public interface ISandboxNodeGateway
     IAsyncEnumerable<ExecuteCommandStreamEvent> ExecuteCommandStreamAsync(string baseUrl, string apiToken, string sandboxId, ExecuteCommandRequest request, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> PauseSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> ResumeSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
+    Task<SandboxInfoResponse?> StopSandboxAsync(string baseUrl, string apiToken, string sandboxId, int timeoutSeconds, CancellationToken cancellationToken);
+    Task<SandboxInfoResponse?> StartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
+    Task<SandboxInfoResponse?> UpdateSandboxResourcesAsync(string baseUrl, string apiToken, string sandboxId, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<CreateSandboxSnapshotResponse?> CreateSnapshotAsync(string baseUrl, string apiToken, string sandboxId, CreateSandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task DeleteSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
@@ -28,6 +31,11 @@ public interface ISandboxNodeGateway
     Task<SearchFilesResponse?> SearchFilesAsync(string baseUrl, string apiToken, string sandboxId, SearchFilesRequest request, CancellationToken cancellationToken);
     Task<ClientWebSocket> ConnectWebSocketAsync(Uri remoteUri, string apiToken, CancellationToken cancellationToken);
     Task BridgeWebSocketAsync(WebSocket upstream, WebSocket clientSocket, CancellationToken cancellationToken);
+    Task<VolumeInfoResponse> EnsureVolumeAsync(string baseUrl, string apiToken, CreateVolumeRequest request, CancellationToken cancellationToken);
+    Task<VolumeInfoResponse?> ResizeVolumeAsync(string baseUrl, string apiToken, string volumeId, ResizeVolumeRequest request, CancellationToken cancellationToken);
+    Task DeleteVolumeAsync(string baseUrl, string apiToken, string volumeId, CancellationToken cancellationToken);
+    Task<PushVolumeS3Response> PushVolumeS3Async(string baseUrl, string apiToken, string volumeId, PushVolumeS3Request request, CancellationToken cancellationToken);
+    Task<PullVolumeS3Response> PullVolumeS3Async(string baseUrl, string apiToken, string volumeId, PullVolumeS3Request request, CancellationToken cancellationToken);
 }
 
 public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory) : ISandboxNodeGateway
@@ -160,6 +168,43 @@ public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory)
     public Task<SandboxInfoResponse?> ResumeSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)
         => SendLifecycleActionAsync(baseUrl, apiToken, sandboxId, "resume", cancellationToken);
 
+    public async Task<SandboxInfoResponse?> StopSandboxAsync(string baseUrl, string apiToken, string sandboxId, int timeoutSeconds, CancellationToken cancellationToken)
+    {
+        var payload = new StopSandboxRequest { TimeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : 10 };
+        using var request = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/sandboxes/{Uri.EscapeDataString(sandboxId)}/stop"), apiToken, payload);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(response, "Stop sandbox", cancellationToken);
+        return await response.Content.ReadFromJsonAsync<SandboxInfoResponse>(JsonOptions, cancellationToken);
+    }
+
+    public Task<SandboxInfoResponse?> StartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)
+        => SendLifecycleActionAsync(baseUrl, apiToken, sandboxId, "start", cancellationToken);
+
+    public async Task<SandboxInfoResponse?> UpdateSandboxResourcesAsync(
+        string baseUrl,
+        string apiToken,
+        string sandboxId,
+        UpdateSandboxResourcesRequest requestBody,
+        CancellationToken cancellationToken)
+    {
+        using var request = CreateJsonRequest(HttpMethod.Patch, Combine(baseUrl, $"/v1/sandboxes/{Uri.EscapeDataString(sandboxId)}/resources"), apiToken, requestBody);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(response, "Update sandbox resources", cancellationToken);
+        return await response.Content.ReadFromJsonAsync<SandboxInfoResponse>(JsonOptions, cancellationToken);
+    }
+
     public Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)
         => SendLifecycleActionAsync(baseUrl, apiToken, sandboxId, "restart", cancellationToken);
 
@@ -278,6 +323,60 @@ public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory)
         await Task.WhenAny(forward, backward);
         await CloseQuietlyAsync(upstream);
         await CloseQuietlyAsync(clientSocket);
+    }
+
+    public async Task<VolumeInfoResponse> EnsureVolumeAsync(string baseUrl, string apiToken, CreateVolumeRequest request, CancellationToken cancellationToken)
+    {
+        using var httpRequest = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, "/v1/volumes"), apiToken, request);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
+        await EnsureSuccessAsync(response, "Ensure managed volume", cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<VolumeInfoResponse>(JsonOptions, cancellationToken))!;
+    }
+
+    public async Task<VolumeInfoResponse?> ResizeVolumeAsync(string baseUrl, string apiToken, string volumeId, ResizeVolumeRequest request, CancellationToken cancellationToken)
+    {
+        using var httpRequest = CreateJsonRequest(HttpMethod.Patch, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}"), apiToken, request);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(response, "Resize managed volume", cancellationToken);
+        return await response.Content.ReadFromJsonAsync<VolumeInfoResponse>(JsonOptions, cancellationToken);
+    }
+
+    public async Task DeleteVolumeAsync(string baseUrl, string apiToken, string volumeId, CancellationToken cancellationToken)
+    {
+        using var request = CreateRequest(HttpMethod.Delete, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}"), apiToken);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return;
+        }
+
+        await EnsureSuccessAsync(response, "Delete managed volume", cancellationToken);
+    }
+
+    public async Task<PushVolumeS3Response> PushVolumeS3Async(string baseUrl, string apiToken, string volumeId, PushVolumeS3Request request, CancellationToken cancellationToken)
+    {
+        using var httpRequest = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/push-s3"), apiToken, request);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
+        await EnsureSuccessAsync(response, "Push volume snapshot to S3", cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<PushVolumeS3Response>(JsonOptions, cancellationToken))!;
+    }
+
+    public async Task<PullVolumeS3Response> PullVolumeS3Async(string baseUrl, string apiToken, string volumeId, PullVolumeS3Request request, CancellationToken cancellationToken)
+    {
+        using var httpRequest = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/pull-s3"), apiToken, request);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
+        await EnsureSuccessAsync(response, "Pull volume snapshot from S3", cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<PullVolumeS3Response>(JsonOptions, cancellationToken))!;
     }
 
     private async Task<SandboxInfoResponse?> SendLifecycleActionAsync(string baseUrl, string apiToken, string sandboxId, string action, CancellationToken cancellationToken)

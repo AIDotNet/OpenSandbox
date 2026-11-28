@@ -9,11 +9,20 @@ public sealed class SandboxResourceLimits
 {
     public string? Cpu { get; set; }
     public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
+    public string? StorageSize { get; set; }
 }
 
 public sealed class SandboxHostVolume
 {
     public string Path { get; set; } = string.Empty;
+}
+
+public sealed class SandboxManagedVolume
+{
+    public string Name { get; set; } = string.Empty;
+    public int? SizeGb { get; set; }
+    public string? S3SyncPolicy { get; set; }
 }
 
 public sealed class SandboxVolumeSpec
@@ -23,6 +32,7 @@ public sealed class SandboxVolumeSpec
     public bool? ReadOnly { get; set; }
     public string? SubPath { get; set; }
     public SandboxHostVolume? Host { get; set; }
+    public SandboxManagedVolume? Managed { get; set; }
 }
 
 public sealed class SandboxNetworkRule
@@ -45,6 +55,7 @@ public sealed class SandboxNetworkPolicy
     /// - "Allow":    default Docker bridge network, outbound access allowed (previous behavior)
     /// - "Deny":     run with --network none, no networking at all
     /// - "Internal": attach to an internal Docker network, no outbound access
+    /// - "Egress":   attach to the managed egress bridge network (e.g. osb-cloud) without publishing host ports
     /// </summary>
     public string DefaultAction { get; set; } = "Allow";
 
@@ -63,5 +74,6 @@ public enum SandboxNetworkMode
 {
     Bridge,
     None,
-    Internal
+    Internal,
+    Egress
 }

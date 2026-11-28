@@ -26,24 +26,31 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
     private readonly DockerRuntimeOptions _options;
     private readonly ILogger<DockerSandboxRuntime> _logger;
     private readonly DockerEngineClient _client;
+    private readonly IManagedVolumeManager? _managedVolumeManager;
     private readonly bool _ownsClient;
 
-    public DockerSandboxRuntime(IOptions<DockerRuntimeOptions> options, ILogger<DockerSandboxRuntime> logger)
+    public DockerSandboxRuntime(
+        IOptions<DockerRuntimeOptions> options,
+        ILogger<DockerSandboxRuntime> logger,
+        IManagedVolumeManager? managedVolumeManager = null)
     {
         _options = options.Value;
         _logger = logger;
         _client = new DockerEngineClient(_options);
+        _managedVolumeManager = managedVolumeManager;
         _ownsClient = true;
     }
 
     internal DockerSandboxRuntime(
         DockerRuntimeOptions options,
         ILogger<DockerSandboxRuntime> logger,
-        DockerEngineClient client)
+        DockerEngineClient client,
+        IManagedVolumeManager? managedVolumeManager = null)
     {
         _options = options;
         _logger = logger;
         _client = client;
+        _managedVolumeManager = managedVolumeManager;
         _ownsClient = false;
     }
 
@@ -72,10 +79,16 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
                 hostNetworkMode = _options.InternalNetworkName;
             }
         }
+        else if (networkMode == SandboxNetworkMode.Egress)
+        {
+            var egressNetwork = string.IsNullOrWhiteSpace(_options.EgressNetworkName) ? "osb-cloud" : _options.EgressNetworkName.Trim();
+            await _client.EnsureBridgeNetworkAsync(egressNetwork, internalOnly: false, cancellationToken);
+            hostNetworkMode = egressNetwork;
+        }
 
         var exposedPorts = new Dictionary<string, object>();
         var portBindings = new Dictionary<string, List<Dictionary<string, string>>>();
-        if (networkMode != SandboxNetworkMode.None)
+        if (networkMode is not (SandboxNetworkMode.None or SandboxNetworkMode.Egress))
         {
             foreach (var port in _options.PublishedPorts.Where(static p => p > 0).Distinct())
             {
@@ -91,7 +104,7 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             ? memoryBytes.Value
             : null;
 
-        var binds = BuildValidatedBinds(record.Volumes);
+        var binds = await BuildValidatedBindsAsync(record.Volumes, cancellationToken);
 
         var labels = new Dictionary<string, string>
         {
@@ -150,6 +163,17 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             }
             : null;
 
+        var effectivePidsLimit = record.ResourceLimits?.PidsLimit is > 0
+            ? record.ResourceLimits.PidsLimit
+            : (_options.Security.PidsLimit is > 0 ? _options.Security.PidsLimit : null);
+        var effectiveRuntime = !string.IsNullOrWhiteSpace(record.Runtime)
+            ? record.Runtime.Trim()
+            : (string.IsNullOrWhiteSpace(_options.Security.Runtime) ? null : _options.Security.Runtime);
+        var storageOpt = !string.IsNullOrWhiteSpace(record.ResourceLimits?.StorageSize)
+            ? new Dictionary<string, string> { ["size"] = record.ResourceLimits.StorageSize.Trim() }
+            : null;
+        var restartPolicy = BuildRestartPolicy(record.RestartPolicy);
+
         var createPayload = new Dictionary<string, object?>
         {
             ["Image"] = record.Image,
@@ -169,9 +193,11 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
                 ["Binds"] = binds.Count > 0 ? binds : null,
                 ["CapDrop"] = capDrop,
                 ["SecurityOpt"] = securityOpts,
-                ["PidsLimit"] = _options.Security.PidsLimit is > 0 ? _options.Security.PidsLimit : null,
+                ["PidsLimit"] = effectivePidsLimit,
                 ["ReadonlyRootfs"] = _options.Security.ReadonlyRootfs ? true : null,
-                ["Runtime"] = string.IsNullOrWhiteSpace(_options.Security.Runtime) ? null : _options.Security.Runtime,
+                ["Runtime"] = effectiveRuntime,
+                ["StorageOpt"] = storageOpt,
+                ["RestartPolicy"] = restartPolicy,
                 ["ExtraHosts"] = extraHosts
             }
         };
@@ -179,13 +205,17 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
         DockerContainerCreateResponse created;
         try
         {
-            created = await _client.CreateContainerAsync(record.ContainerName, createPayload, cancellationToken);
+            created = await CreateContainerWithOptionalPullAsync(record, createPayload, cancellationToken);
         }
-        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        catch (DockerEngineException ex) when (storageOpt != null
+            && !_options.Volumes.RequireXfsQuota
+            && ex.Message.Contains("storage-opt", StringComparison.OrdinalIgnoreCase))
         {
-            _logger.LogInformation("Image {Image} not found locally; pulling from registry via Docker Engine API.", record.Image);
-            await _client.PullImageAsync(record.Image, cancellationToken);
-            created = await _client.CreateContainerAsync(record.ContainerName, createPayload, cancellationToken);
+            _logger.LogWarning(
+                "Docker host does not support overlay2 StorageOpt ({StorageSize}); retrying container creation without StorageOpt because Volumes:RequireXfsQuota is false.",
+                record.ResourceLimits?.StorageSize);
+            ((Dictionary<string, object?>)createPayload["HostConfig"]!)["StorageOpt"] = null;
+            created = await CreateContainerWithOptionalPullAsync(record, createPayload, cancellationToken);
         }
 
         try
@@ -206,6 +236,23 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
         }
 
         return created.Id;
+    }
+
+    private async Task<DockerContainerCreateResponse> CreateContainerWithOptionalPullAsync(
+        SandboxRecord record,
+        Dictionary<string, object?> createPayload,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _client.CreateContainerAsync(record.ContainerName, createPayload, cancellationToken);
+        }
+        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            _logger.LogInformation("Image {Image} not found locally; pulling from registry via Docker Engine API.", record.Image);
+            await _client.PullImageAsync(record.Image, cancellationToken);
+            return await _client.CreateContainerAsync(record.ContainerName, createPayload, cancellationToken);
+        }
     }
 
     public async Task DeleteAsync(string containerName, CancellationToken cancellationToken)
@@ -249,6 +296,64 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
     public Task ResumeAsync(string containerName, CancellationToken cancellationToken)
     {
         return _client.UnpauseContainerAsync(containerName, cancellationToken);
+    }
+
+    public async Task StopAsync(string containerName, int timeoutSeconds, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _client.StopContainerAsync(containerName, timeoutSeconds, cancellationToken);
+        }
+        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new SandboxNotFoundException("Docker container not found.", innerException: ex);
+        }
+    }
+
+    public async Task StartAsync(string containerName, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _client.StartContainerAsync(containerName, cancellationToken);
+        }
+        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new SandboxNotFoundException("Docker container not found.", innerException: ex);
+        }
+    }
+
+    public async Task UpdateResourcesAsync(string containerName, SandboxResourceLimits limits, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(limits);
+
+        var nanoCpus = ConvertCpuToNanoCpus(limits.Cpu);
+        var memoryBytes = ConvertMemoryToBytes(limits.Memory);
+        long? memorySwap = memoryBytes.HasValue && _options.Security.DisableSwap
+            ? memoryBytes.Value
+            : null;
+        long? pidsLimit = limits.PidsLimit is > 0 ? limits.PidsLimit : null;
+
+        if (!nanoCpus.HasValue && !memoryBytes.HasValue && !pidsLimit.HasValue)
+        {
+            throw new SandboxValidationException("At least one resource limit (cpu, memory, pidsLimit) must be specified.");
+        }
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["NanoCpus"] = nanoCpus,
+            ["Memory"] = memoryBytes,
+            ["MemorySwap"] = memorySwap,
+            ["PidsLimit"] = pidsLimit
+        };
+
+        try
+        {
+            await _client.UpdateContainerAsync(containerName, payload, cancellationToken);
+        }
+        catch (DockerEngineException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new SandboxNotFoundException("Docker container not found.", innerException: ex);
+        }
     }
 
     public async Task RestartAsync(string containerName, CancellationToken cancellationToken)
@@ -969,11 +1074,34 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             return SandboxNetworkMode.Internal;
         }
 
+        if (string.Equals(action, "Egress", StringComparison.OrdinalIgnoreCase))
+        {
+            return SandboxNetworkMode.Egress;
+        }
+
         throw new SandboxValidationException(
-            $"Unsupported networkPolicy.defaultAction '{action}'. Supported values: Allow, Deny, Internal.");
+            $"Unsupported networkPolicy.defaultAction '{action}'. Supported values: Allow, Deny, Internal, Egress.");
+    }
+
+    private static Dictionary<string, object>? BuildRestartPolicy(string? policy)
+    {
+        if (string.IsNullOrWhiteSpace(policy))
+        {
+            return null;
+        }
+
+        var normalized = policy.Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "no" or "always" or "unless-stopped" or "on-failure" => new Dictionary<string, object> { ["Name"] = normalized },
+            _ => throw new SandboxValidationException($"Unsupported restartPolicy '{policy}'. Supported values: no, always, unless-stopped, on-failure.")
+        };
     }
 
     internal List<string> BuildValidatedBinds(List<SandboxVolumeSpec>? volumes)
+        => BuildValidatedBindsAsync(volumes, CancellationToken.None).GetAwaiter().GetResult();
+
+    internal async Task<List<string>> BuildValidatedBindsAsync(List<SandboxVolumeSpec>? volumes, CancellationToken cancellationToken)
     {
         var binds = new List<string>();
         if (volumes == null || volumes.Count == 0)
@@ -992,7 +1120,34 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
 
         foreach (var volume in volumes)
         {
-            if (string.IsNullOrWhiteSpace(volume.MountPath) || string.IsNullOrWhiteSpace(volume.Host?.Path))
+            if (string.IsNullOrWhiteSpace(volume.MountPath))
+            {
+                continue;
+            }
+
+            if (volume.Managed != null)
+            {
+                if (_managedVolumeManager == null)
+                {
+                    throw new SandboxConflictException(
+                        "Managed volumes are not configured on this node.",
+                        "ManagedVolumesDisabled");
+                }
+
+                var managedName = string.IsNullOrWhiteSpace(volume.Managed.Name) ? volume.Name : volume.Managed.Name;
+                var info = await _managedVolumeManager.EnsureVolumeAsync(managedName, volume.Managed.SizeGb, cancellationToken);
+                var managedMountPath = NormalizeContainerPath(volume.MountPath);
+                var managedBind = $"{info.HostPath}:{managedMountPath}";
+                if (volume.ReadOnly == true)
+                {
+                    managedBind += ":ro";
+                }
+
+                binds.Add(managedBind);
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(volume.Host?.Path))
             {
                 continue;
             }
@@ -1147,6 +1302,10 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
     private static SandboxRuntimeState MapState(DockerContainerState? state)
     {
         var status = state?.Status?.ToLowerInvariant();
+        var isCleanStop = string.Equals(status, "exited", StringComparison.OrdinalIgnoreCase)
+            && state?.OomKilled != true
+            && state?.ExitCode is 0 or 143;
+
         var mappedState = status switch
         {
             "created" => SandboxStateNames.Creating,
@@ -1155,7 +1314,7 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             "restarting" => SandboxStateNames.Resuming,
             "removing" => SandboxStateNames.Deleting,
             "dead" => SandboxStateNames.Error,
-            "exited" => SandboxStateNames.Error,
+            "exited" => isCleanStop ? SandboxStateNames.Stopped : SandboxStateNames.Error,
             _ => SandboxStateNames.Error
         };
 
@@ -1166,6 +1325,10 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             {
                 message = "Container was killed due to out-of-memory (OOM).";
             }
+            else if (isCleanStop)
+            {
+                message = "Container stopped.";
+            }
             else if (string.Equals(status, "exited", StringComparison.OrdinalIgnoreCase))
             {
                 message = $"Container exited with code {state?.ExitCode}";
@@ -1175,7 +1338,7 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
         return new SandboxRuntimeState
         {
             State = mappedState,
-            Reason = state?.OomKilled == true ? "oom" : status,
+            Reason = state?.OomKilled == true ? "oom" : (isCleanStop ? "stopped" : status),
             Message = message
         };
     }
@@ -1189,7 +1352,7 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             "paused" => SandboxStateNames.Paused,
             "restarting" => SandboxStateNames.Resuming,
             "removing" => SandboxStateNames.Deleting,
-            "exited" => SandboxStateNames.Error,
+            "exited" => SandboxStateNames.Stopped,
             "dead" => SandboxStateNames.Error,
             _ => SandboxStateNames.Error
         };
@@ -1203,8 +1366,10 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             "start" => (SandboxStateNames.Running, "running", null),
             "unpause" => (SandboxStateNames.Running, "running", null),
             "pause" => (SandboxStateNames.Paused, "paused", null),
+            "stop" => (SandboxStateNames.Stopped, "stopped", "Container stopped"),
             "restart" => (SandboxStateNames.Running, "running", null),
             "oom" => (SandboxStateNames.Error, "oom", "Container was killed due to out-of-memory (OOM)."),
+            "die" when exitCode is "0" or "143" => (SandboxStateNames.Stopped, "stopped", $"Container stopped with code {exitCode}"),
             "die" => (SandboxStateNames.Error, "exited", string.IsNullOrWhiteSpace(exitCode) ? "Container exited." : $"Container exited with code {exitCode}"),
             "destroy" => (SandboxStateNames.Deleted, "deleted", "Container removed"),
             _ => null

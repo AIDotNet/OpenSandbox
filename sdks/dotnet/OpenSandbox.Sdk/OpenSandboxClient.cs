@@ -79,6 +79,8 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
             metadata = request.Metadata,
             entrypoint = request.Entrypoint,
             volumes = request.Volumes,
+            runtime = request.Runtime,
+            restartPolicy = request.RestartPolicy,
             extensions = request.Extensions,
             networkPolicy = request.NetworkPolicy ?? new SandboxNetworkPolicy { DefaultAction = "Allow" }
         };
@@ -408,6 +410,30 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
     {
         EnsureSandboxId(sandboxId);
         return SendOptionalAsync<Sandbox>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/resume", null, "Resume sandbox", cancellationToken);
+    }
+
+    public Task<Sandbox?> StopSandboxAsync(string sandboxId, int timeoutSeconds = 10, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        var payload = new { timeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : 10 };
+        return SendOptionalAsync<Sandbox>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/stop", payload, "Stop sandbox", cancellationToken);
+    }
+
+    public Task<Sandbox?> StartSandboxAsync(string sandboxId, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        return SendOptionalAsync<Sandbox>(HttpMethod.Post, $"sandboxes/{Uri.EscapeDataString(sandboxId)}/start", null, "Start sandbox", cancellationToken);
+    }
+
+    public Task<Sandbox?> UpdateSandboxResourcesAsync(string sandboxId, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken = default)
+    {
+        EnsureSandboxId(sandboxId);
+        if (request == null)
+        {
+            throw new ArgumentNullException(nameof(request));
+        }
+
+        return SendOptionalAsync<Sandbox>(new HttpMethod("PATCH"), $"sandboxes/{Uri.EscapeDataString(sandboxId)}/resources", request, "Update sandbox resources", cancellationToken);
     }
 
     public Task<Sandbox?> RestartSandboxAsync(string sandboxId, CancellationToken cancellationToken = default)

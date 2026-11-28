@@ -9,6 +9,8 @@ public sealed class SandboxResourceLimits
 {
     public string? Cpu { get; set; }
     public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
+    public string? StorageSize { get; set; }
 }
 
 public sealed class SandboxHostVolume

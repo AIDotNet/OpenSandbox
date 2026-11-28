@@ -22,6 +22,12 @@ public sealed class DockerRuntimeOptions
     public string InternalNetworkName { get; set; } = "opensandbox-internal";
 
     /// <summary>
+    /// Name of the managed egress Docker bridge network used when networkPolicy.defaultAction = "Egress"
+    /// (typically governed by host nftables rules such as osb-cloud).
+    /// </summary>
+    public string EgressNetworkName { get; set; } = "osb-cloud";
+
+    /// <summary>
     /// When true, sandboxes using networkPolicy.defaultAction = "Internal" receive a dedicated per-sandbox
     /// internal Docker network ("opensandbox-net-{id}") to prevent lateral container-to-container traffic.
     /// </summary>
@@ -69,6 +75,48 @@ public sealed class DockerRuntimeOptions
     ];
 
     public DockerSecurityOptions Security { get; set; } = new();
+
+    public ManagedVolumeOptions Volumes { get; set; } = new();
+}
+
+public sealed class ManagedVolumeOptions
+{
+    /// <summary>
+    /// Host root directory where managed persistent sandbox volumes are stored.
+    /// Relative paths are resolved against the current working directory.
+    /// </summary>
+    public string RootPath { get; set; } = "data/volumes";
+
+    /// <summary>
+    /// Enables Linux XFS project quota enforcement (<c>xfs_quota</c>) for managed volumes.
+    /// </summary>
+    public bool EnableXfsQuota { get; set; }
+
+    /// <summary>
+    /// When true and <see cref="EnableXfsQuota"/> is enabled, fails volume creation/resize if <c>xfs_quota</c>
+    /// cannot be applied (for example on non-XFS filesystems). When false, logs a warning and continues.
+    /// </summary>
+    public bool RequireXfsQuota { get; set; }
+
+    /// <summary>
+    /// Starting numeric project ID allocated to managed volumes when XFS project quotas are enabled.
+    /// </summary>
+    public int XfsProjectIdStart { get; set; } = 10000;
+
+    /// <summary>
+    /// Default managed volume quota in GiB when not specified by the caller.
+    /// </summary>
+    public int DefaultSizeGb { get; set; } = 20;
+
+    /// <summary>
+    /// Maximum permitted managed volume quota in GiB.
+    /// </summary>
+    public int MaxSizeGb { get; set; } = 1024;
+
+    /// <summary>
+    /// HTTP timeout in seconds for S3 snapshot upload/download calls.
+    /// </summary>
+    public int S3TimeoutSeconds { get; set; } = 300;
 }
 
 public sealed class DockerSecurityOptions

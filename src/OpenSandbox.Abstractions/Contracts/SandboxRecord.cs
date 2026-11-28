@@ -12,6 +12,8 @@ public sealed class SandboxRecord
     public List<SandboxVolumeSpec>? Volumes { get; set; }
     public SandboxNetworkPolicy? NetworkPolicy { get; set; }
     public SandboxResourceLimits? ResourceLimits { get; set; }
+    public string? Runtime { get; set; }
+    public string? RestartPolicy { get; set; }
     public int? TimeoutSeconds { get; set; }
     public bool NeverExpires { get; set; }
     public DateTimeOffset CreatedAt { get; set; }

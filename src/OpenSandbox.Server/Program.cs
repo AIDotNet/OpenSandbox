@@ -24,6 +24,7 @@ app.UseMiddleware<ApiKeyAuthenticationMiddleware>();
 var v1 = app.MapGroup("/v1");
 v1.MapSandboxEndpoints();
 v1.MapSandboxFileEndpoints();
+v1.MapVolumeEndpoints();
 app.MapSandboxStreamAndProxyEndpoints();
 
 app.Run();

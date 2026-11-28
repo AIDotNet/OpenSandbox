@@ -1,0 +1,81 @@
+#!/usr/bin/env nft -f
+# =============================================================================
+# OpenSandbox Cloud Egress Isolation Ruleset (table inet opensandbox_cloud)
+# =============================================================================
+# Protects host services, RFC1918 internal networks, cloud metadata endpoints,
+# and blocks SMTP spam ports for all containers attached to bridge `br-osb-cloud`.
+#
+# Customize `ALLOWED_RELAY_V4` below if Octopus-Server runs on a private IP.
+# Apply: nft -f /etc/nftables.d/opensandbox-cloud.nft
+# =============================================================================
+
+table inet opensandbox_cloud
+delete table inet opensandbox_cloud
+
+table inet opensandbox_cloud {
+    set blocked_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            10.0.0.0/8,
+            100.64.0.0/10,
+            100.100.100.200/32,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            172.16.0.0/12,
+            192.168.0.0/16,
+            224.0.0.0/4,
+            240.0.0.0/4
+        }
+    }
+
+    set blocked_v6 {
+        type ipv6_addr
+        flags interval
+        elements = {
+            ::1/128,
+            fc00::/7,
+            fe80::/10,
+            fd00:ec2::254/128,
+            ff00::/8
+        }
+    }
+
+    # Optional private IPv4 destinations explicitly reachable from cloud sandboxes
+    # (e.g., internal Octopus Relay / DNS resolver). Populated by setup-node.sh.
+    set allowed_internal_v4 {
+        type ipv4_addr
+        flags interval
+    }
+
+    chain input {
+        type filter hook input priority -10; policy accept;
+
+        # Prevent containers on br-osb-cloud from probing host services (ControlPlane, Node Agent, SSH, DB)
+        iifname "br-osb-cloud" ct state established,related accept
+        iifname "br-osb-cloud" udp dport 53 accept
+        iifname "br-osb-cloud" tcp dport 53 accept
+        iifname "br-osb-cloud" ip daddr @allowed_internal_v4 accept
+        iifname "br-osb-cloud" drop
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+
+        # Allow return traffic for established flows
+        oifname "br-osb-cloud" ct state established,related accept
+
+        # Block lateral traffic across the bridge (defense-in-depth alongside enable_icc=false)
+        iifname "br-osb-cloud" oifname "br-osb-cloud" drop
+
+        # Allow explicitly allowlisted internal relay/server endpoints before blocking private CIDRs
+        iifname "br-osb-cloud" ip daddr @allowed_internal_v4 accept
+
+        # Drop RFC1918, CGNAT, loopback, link-local, and cloud metadata destinations
+        iifname "br-osb-cloud" ip daddr @blocked_v4 reject with icmp type admin-prohibited
+        iifname "br-osb-cloud" ip6 daddr @blocked_v6 reject with icmpv6 type admin-prohibited
+
+        # Block outbound SMTP spam ports
+        iifname "br-osb-cloud" tcp dport { 25, 465, 587 } reject with tcp reset
+    }
+}

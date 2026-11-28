@@ -703,6 +703,133 @@ public sealed class DockerSandboxRuntimeTests
         }
     }
 
+    [Fact]
+    public async Task StopStartUpdateResourcesAndEgressNetwork_UseDockerEngineApiProperly()
+    {
+        string? capturedCreateBody = null;
+        string? capturedUpdateBody = null;
+        var networkCreated = false;
+        var stopCalled = false;
+        var startCalled = false;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (req.Method == HttpMethod.Get && path == "/v1.43/networks/osb-cloud")
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/v1.43/networks/create")
+            {
+                networkCreated = true;
+                var netBody = await req.Content!.ReadAsStringAsync(ct);
+                Assert.Contains("\"osb-cloud\"", netBody, StringComparison.Ordinal);
+                Assert.Contains("\"Internal\":false", netBody, StringComparison.Ordinal);
+                return JsonResponse(HttpStatusCode.Created, new { Id = "net-cloud" });
+            }
+
+            if (req.Method == HttpMethod.Post && path.StartsWith("/v1.43/containers/create?", StringComparison.Ordinal))
+            {
+                capturedCreateBody = await req.Content!.ReadAsStringAsync(ct);
+                return JsonResponse(HttpStatusCode.Created, new { Id = "cid-egress" });
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/v1.43/containers/cid-egress/start")
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/v1.43/containers/osb-cloud-1/stop?t=15")
+            {
+                stopCalled = true;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/v1.43/containers/osb-cloud-1/start")
+            {
+                startCalled = true;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/v1.43/containers/osb-cloud-1/update")
+            {
+                capturedUpdateBody = await req.Content!.ReadAsStringAsync(ct);
+                return JsonResponse(HttpStatusCode.OK, new { Warnings = Array.Empty<string>() });
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/v1.43/containers/osb-cloud-1/json")
+            {
+                return JsonResponse(HttpStatusCode.OK, new
+                {
+                    Id = "cid-egress",
+                    State = new { Status = "exited", Running = false, Paused = false, OOMKilled = false, ExitCode = 143 }
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var client = new DockerEngineClient(handler);
+        using var runtime = new DockerSandboxRuntime(new DockerRuntimeOptions(), NullLogger<DockerSandboxRuntime>.Instance, client);
+
+        var id = await runtime.CreateAsync(new SandboxRecord
+        {
+            Id = "sb-cloud-1",
+            ContainerName = "osb-cloud-1",
+            Image = "octopus-cloud-host:dev",
+            Runtime = "runsc",
+            RestartPolicy = "unless-stopped",
+            NetworkPolicy = new SandboxNetworkPolicy { DefaultAction = "Egress" },
+            ResourceLimits = new SandboxResourceLimits
+            {
+                Cpu = "2000m",
+                Memory = "4Gi",
+                PidsLimit = 1024,
+                StorageSize = "3G"
+            }
+        }, CancellationToken.None);
+
+        Assert.Equal("cid-egress", id);
+        Assert.True(networkCreated);
+        Assert.NotNull(capturedCreateBody);
+        using (var doc = JsonDocument.Parse(capturedCreateBody!))
+        {
+            var hostConfig = doc.RootElement.GetProperty("HostConfig");
+            Assert.Equal("osb-cloud", hostConfig.GetProperty("NetworkMode").GetString());
+            Assert.Equal("runsc", hostConfig.GetProperty("Runtime").GetString());
+            Assert.Equal(1024, hostConfig.GetProperty("PidsLimit").GetInt64());
+            Assert.Equal("3G", hostConfig.GetProperty("StorageOpt").GetProperty("size").GetString());
+            Assert.Equal("unless-stopped", hostConfig.GetProperty("RestartPolicy").GetProperty("Name").GetString());
+            Assert.True(!hostConfig.TryGetProperty("PortBindings", out var pb) || pb.ValueKind == JsonValueKind.Null);
+        }
+
+        await runtime.StopAsync("osb-cloud-1", 15, CancellationToken.None);
+        Assert.True(stopCalled);
+
+        var inspected = await runtime.InspectAsync("osb-cloud-1", CancellationToken.None);
+        Assert.NotNull(inspected);
+        Assert.Equal(SandboxStateNames.Stopped, inspected!.State);
+
+        await runtime.StartAsync("osb-cloud-1", CancellationToken.None);
+        Assert.True(startCalled);
+
+        await runtime.UpdateResourcesAsync("osb-cloud-1", new SandboxResourceLimits
+        {
+            Cpu = "4000m",
+            Memory = "8Gi",
+            PidsLimit = 2048
+        }, CancellationToken.None);
+        Assert.NotNull(capturedUpdateBody);
+        using (var doc = JsonDocument.Parse(capturedUpdateBody!))
+        {
+            Assert.Equal(4_000_000_000L, doc.RootElement.GetProperty("NanoCpus").GetInt64());
+            Assert.Equal(8L * 1024 * 1024 * 1024, doc.RootElement.GetProperty("Memory").GetInt64());
+            Assert.Equal(8L * 1024 * 1024 * 1024, doc.RootElement.GetProperty("MemorySwap").GetInt64());
+            Assert.Equal(2048, doc.RootElement.GetProperty("PidsLimit").GetInt64());
+        }
+    }
+
     private sealed class FakeWebSocket(IEnumerable<string> incomingMessages) : WebSocket
     {
         private readonly Queue<string> _queue = new(incomingMessages);

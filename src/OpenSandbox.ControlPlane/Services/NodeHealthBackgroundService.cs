@@ -65,9 +65,9 @@ public sealed class NodeHealthBackgroundService(
             return;
         }
 
-        // Recalculate allocated capacity per node from active instances in DB.
+        // Recalculate allocated capacity per node from compute-consuming instances in DB (Stopped/Deleted release compute).
         var activeInstances = await dbContext.Instances
-            .Where(static x => x.State != SandboxStateNames.Deleted)
+            .Where(static x => x.State != SandboxStateNames.Deleted && x.State != SandboxStateNames.Stopped)
             .GroupBy(static x => x.NodeId)
             .Select(static g => new
             {

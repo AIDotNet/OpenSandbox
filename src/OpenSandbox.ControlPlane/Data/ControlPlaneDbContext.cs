@@ -11,6 +11,7 @@ public sealed class ControlPlaneDbContext(DbContextOptions<ControlPlaneDbContext
     public DbSet<AppTemplate> Templates => Set<AppTemplate>();
     public DbSet<AppTemplateVersion> TemplateVersions => Set<AppTemplateVersion>();
     public DbSet<SandboxInstance> Instances => Set<SandboxInstance>();
+    public DbSet<SandboxVolume> Volumes => Set<SandboxVolume>();
     public DbSet<AuditLogEntry> AuditLogs => Set<AuditLogEntry>();
     public DbSet<TemplateWarmPool> WarmPools => Set<TemplateWarmPool>();
     public DbSet<WarmPoolSlot> WarmPoolSlots => Set<WarmPoolSlot>();
@@ -82,11 +83,34 @@ public sealed class ControlPlaneDbContext(DbContextOptions<ControlPlaneDbContext
             entity.Property(static x => x.SandboxId).HasMaxLength(128);
             entity.Property(static x => x.ContainerId).HasMaxLength(128);
             entity.Property(static x => x.Image).HasMaxLength(256);
+            entity.Property(static x => x.Pool).HasMaxLength(64);
+            entity.Property(static x => x.Runtime).HasMaxLength(64);
+            entity.Property(static x => x.RestartPolicy).HasMaxLength(32);
+            entity.Property(static x => x.StorageSize).HasMaxLength(32);
             entity.Property(static x => x.NetworkPolicyAction).HasMaxLength(32);
+            entity.Property(static x => x.EntrypointJson).HasColumnType("TEXT");
+            entity.Property(static x => x.NodeSelectorJson).HasColumnType("TEXT");
             entity.Property(static x => x.PortsJson).HasColumnType("TEXT");
+            entity.Property(static x => x.EncryptedEnvJson).HasColumnType("TEXT");
             entity.Property(static x => x.EncryptedSecretsJson).HasColumnType("TEXT");
             entity.Property(static x => x.State).HasMaxLength(32);
             entity.Property(static x => x.CreatedBy).HasMaxLength(128);
+            entity.HasOne(static x => x.Volume)
+                .WithOne(static x => x.Instance)
+                .HasForeignKey<SandboxVolume>(static x => x.InstanceId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<SandboxVolume>(entity =>
+        {
+            entity.HasIndex(static x => x.VolumeName).IsUnique();
+            entity.HasIndex(static x => x.InstanceId).IsUnique();
+            entity.Property(static x => x.VolumeName).HasMaxLength(128);
+            entity.Property(static x => x.Pool).HasMaxLength(64);
+            entity.Property(static x => x.MountPath).HasMaxLength(256);
+            entity.Property(static x => x.S3SnapshotKey).HasMaxLength(512);
+            entity.Property(static x => x.S3SnapshotSha256).HasMaxLength(128);
+            entity.Property(static x => x.State).HasMaxLength(32);
         });
 
         modelBuilder.Entity<AuditLogEntry>(entity =>

@@ -141,6 +141,27 @@ internal sealed class DockerEngineClient : IDisposable
         await EnsureSuccessAsync(response, cancellationToken);
     }
 
+    public async Task StopContainerAsync(string containerName, int timeoutSeconds, CancellationToken cancellationToken)
+    {
+        var t = Math.Clamp(timeoutSeconds, 0, 300);
+        var path = BuildPath($"containers/{Uri.EscapeDataString(containerName)}/stop?t={t}");
+        using var request = new HttpRequestMessage(HttpMethod.Post, path);
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotModified)
+        {
+            return;
+        }
+
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    public async Task UpdateContainerAsync(string containerName, object payload, CancellationToken cancellationToken)
+    {
+        var path = BuildPath($"containers/{Uri.EscapeDataString(containerName)}/update");
+        using var response = await SendJsonAsync(HttpMethod.Post, path, payload, cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
     public async Task DeleteContainerAsync(string containerName, CancellationToken cancellationToken)
     {
         var path = BuildPath($"containers/{Uri.EscapeDataString(containerName)}?force=true&v=true");
@@ -278,7 +299,10 @@ internal sealed class DockerEngineClient : IDisposable
         return response.IsSuccessStatusCode;
     }
 
-    public async Task EnsureInternalNetworkAsync(string networkName, CancellationToken cancellationToken)
+    public Task EnsureInternalNetworkAsync(string networkName, CancellationToken cancellationToken)
+        => EnsureBridgeNetworkAsync(networkName, internalOnly: true, cancellationToken);
+
+    public async Task EnsureBridgeNetworkAsync(string networkName, bool internalOnly, CancellationToken cancellationToken)
     {
         if (await NetworkExistsAsync(networkName, cancellationToken))
         {
@@ -291,7 +315,7 @@ internal sealed class DockerEngineClient : IDisposable
             ["Name"] = networkName,
             ["CheckDuplicate"] = true,
             ["Driver"] = "bridge",
-            ["Internal"] = true
+            ["Internal"] = internalOnly
         };
 
         using var response = await SendJsonAsync(HttpMethod.Post, path, payload, cancellationToken);
@@ -549,10 +573,10 @@ internal sealed class DockerEngineClient : IDisposable
 
     private string BuildPath(string relativePath) => $"{_apiVersion}/{relativePath.TrimStart('/')}";
 
-    private Task<HttpResponseMessage> SendJsonAsync(HttpMethod method, string path, object payload, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendJsonAsync(HttpMethod method, string path, object payload, CancellationToken cancellationToken)
     {
         using var request = CreateJsonRequest(method, path, payload);
-        return _httpClient.SendAsync(request, cancellationToken);
+        return await _httpClient.SendAsync(request, cancellationToken);
     }
 
     private static HttpRequestMessage CreateJsonRequest(HttpMethod method, string path, object payload)

@@ -157,11 +157,21 @@ public sealed class SandboxInstance
     public string SandboxId { get; set; } = string.Empty;
     public string? ContainerId { get; set; }
     public string Image { get; set; } = string.Empty;
+    public string? Pool { get; set; }
+    public string? Runtime { get; set; }
+    public string? RestartPolicy { get; set; }
+    public long? PidsLimit { get; set; }
+    public string? StorageSize { get; set; }
     public int CpuMillis { get; set; }
     public long MemoryMiB { get; set; }
     public string NetworkPolicyAction { get; set; } = "Allow";
+    public string? EntrypointJson { get; set; }
+    public string? NodeSelectorJson { get; set; }
     public string PortsJson { get; set; } = "[]";
+    public string? EncryptedEnvJson { get; set; }
     public string? EncryptedSecretsJson { get; set; }
+
+    public SandboxVolume? Volume { get; set; }
 
     public string State { get; set; } = "Creating";
     public string? StatusReason { get; set; }
@@ -171,6 +181,42 @@ public sealed class SandboxInstance
     public DateTimeOffset? ExpiresAt { get; set; }
     public DateTimeOffset LastActivityAt { get; set; } = DateTimeOffset.UtcNow;
     public string CreatedBy { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class SandboxVolume
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string VolumeName { get; set; } = string.Empty;
+
+    public Guid InstanceId { get; set; }
+    public SandboxInstance? Instance { get; set; }
+
+    public string Pool { get; set; } = "free";
+    public string MountPath { get; set; } = "/home/octo";
+    public int SizeGb { get; set; } = 20;
+
+    /// <summary>
+    /// Monotonically increasing write generation incremented on every S3 hibernation sync.
+    /// </summary>
+    public long Generation { get; set; }
+
+    /// <summary>
+    /// Latest generation durably persisted in S3.
+    /// </summary>
+    public long SyncedGeneration { get; set; }
+
+    /// <summary>
+    /// Exclusive lease holder node ID preventing split-brain mounts across nodes.
+    /// </summary>
+    public Guid? LeaseNodeId { get; set; }
+
+    public string? S3SnapshotKey { get; set; }
+    public string? S3SnapshotSha256 { get; set; }
+    public DateTimeOffset? LastSyncedAt { get; set; }
+    public string State { get; set; } = "Attached";
+
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

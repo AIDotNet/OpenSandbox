@@ -19,7 +19,16 @@ public sealed class CreateSandboxRequest
     public Dictionary<string, string>? Metadata { get; set; }
     public SandboxNetworkPolicy? NetworkPolicy { get; set; }
     public List<SandboxVolume>? Volumes { get; set; }
+    public string? Runtime { get; set; }
+    public string? RestartPolicy { get; set; }
     public Dictionary<string, object?>? Extensions { get; set; }
+}
+
+public sealed class UpdateSandboxResourcesRequest
+{
+    public string? Cpu { get; set; }
+    public string? Memory { get; set; }
+    public long? PidsLimit { get; set; }
 }
 
 public sealed class WriteSandboxFileRequest

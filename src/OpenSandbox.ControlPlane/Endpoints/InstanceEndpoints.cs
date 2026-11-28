@@ -56,6 +56,40 @@ public static class InstanceEndpoints
             return Results.Ok(ToInstanceView(instance, ctx, preview));
         });
 
+        v1.MapPost("/instances/{id:guid}/stop", async (Guid id, HttpContext ctx, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            var instance = await orchestration.RunLifecycleActionAsync(caller, id, "stop", ct);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
+        v1.MapPost("/instances/{id:guid}/start", async (Guid id, HttpContext ctx, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            StartInstanceRequest? startRequest = null;
+            if (ctx.Request.ContentLength is > 0 || string.Equals(ctx.Request.Headers.TransferEncoding.ToString(), "chunked", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    startRequest = await JsonSerializer.DeserializeAsync<StartInstanceRequest>(ctx.Request.Body, JsonOptions, ct);
+                }
+                catch (JsonException)
+                {
+                    startRequest = null;
+                }
+            }
+
+            var instance = await orchestration.RunLifecycleActionAsync(caller, id, "start", startRequest, ct);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
+        v1.MapPatch("/instances/{id:guid}/resources", async (Guid id, HttpContext ctx, UpdateInstanceResourcesRequest req, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            var instance = await orchestration.UpdateInstanceResourcesAsync(caller, id, req, ct);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
         v1.MapPost("/instances/{id:guid}/restart", async (Guid id, HttpContext ctx, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
         {
             var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
@@ -238,8 +272,12 @@ public static class InstanceEndpoints
             i.SandboxId,
             i.ContainerId,
             i.Image,
+            i.Pool,
+            i.Runtime,
             Cpu = ResourceQuantityParser.FormatCpuMillis(i.CpuMillis),
             Memory = ResourceQuantityParser.FormatMemoryMiB(i.MemoryMiB),
+            i.PidsLimit,
+            i.StorageSize,
             i.NetworkPolicyAction,
             i.State,
             i.StatusReason,
@@ -249,6 +287,18 @@ public static class InstanceEndpoints
             i.CreatedBy,
             i.CreatedAt,
             i.UpdatedAt,
+            Volume = i.Volume == null ? null : new
+            {
+                i.Volume.VolumeName,
+                i.Volume.Pool,
+                i.Volume.MountPath,
+                i.Volume.SizeGb,
+                i.Volume.Generation,
+                i.Volume.SyncedGeneration,
+                i.Volume.LeaseNodeId,
+                i.Volume.State,
+                i.Volume.LastSyncedAt
+            },
             Previews = previews
         };
     }
