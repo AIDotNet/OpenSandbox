@@ -90,6 +90,13 @@ public static class InstanceEndpoints
             return Results.Ok(ToInstanceView(instance, ctx, preview));
         });
 
+        v1.MapPost("/instances/{id:guid}/throttle", async (Guid id, HttpContext ctx, ThrottleInstanceRequest req, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            var instance = await orchestration.ThrottleInstanceAsync(caller, id, req, ct);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
         v1.MapPost("/instances/{id:guid}/restart", async (Guid id, HttpContext ctx, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
         {
             var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
@@ -278,6 +285,7 @@ public static class InstanceEndpoints
             Memory = ResourceQuantityParser.FormatMemoryMiB(i.MemoryMiB),
             i.PidsLimit,
             i.StorageSize,
+            i.ThrottledMbps,
             i.NetworkPolicyAction,
             i.State,
             i.StatusReason,
@@ -297,7 +305,8 @@ public static class InstanceEndpoints
                 i.Volume.SyncedGeneration,
                 i.Volume.LeaseNodeId,
                 i.Volume.State,
-                i.Volume.LastSyncedAt
+                i.Volume.LastSyncedAt,
+                i.Volume.EvictedAt
             },
             Previews = previews
         };

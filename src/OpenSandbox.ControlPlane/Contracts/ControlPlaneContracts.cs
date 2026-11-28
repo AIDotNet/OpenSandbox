@@ -172,6 +172,14 @@ public sealed class UpdateInstanceResourcesRequest
     public long? PidsLimit { get; set; }
 }
 
+public sealed class ThrottleInstanceRequest
+{
+    /// <summary>
+    /// Target egress bandwidth limit in Mbps. Null or &lt;= 0 lifts throttling.
+    /// </summary>
+    public int? BandwidthMbps { get; set; }
+}
+
 public sealed class CreateWarmPoolRequest
 {
     public string Name { get; set; } = string.Empty;

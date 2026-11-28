@@ -158,5 +158,112 @@ public sealed class InstanceLifecycleBackgroundService(
                 }
             }
         }
+
+        // 3. LRU eviction of local S3-synced free-pool cached volumes
+        await EvictCachedVolumesAsync(db, gateway, secrets, audit, now, cancellationToken);
+    }
+
+    private async Task EvictCachedVolumesAsync(
+        ControlPlaneDbContext db,
+        ISandboxNodeGateway gateway,
+        SecretProtectionService secrets,
+        AuditLogService audit,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var opts = optionsAccessor.Value;
+        if (!opts.VolumeEviction.Enabled || !opts.S3.Enabled)
+        {
+            return;
+        }
+
+        var maxPerNode = opts.VolumeEviction.MaxCachedVolumesPerNode;
+        var maxAgeMinutes = opts.VolumeEviction.MaxCachedVolumeAgeMinutes;
+        if (maxPerNode <= 0 && maxAgeMinutes <= 0)
+        {
+            return;
+        }
+
+        var cachedVolumes = await db.Volumes
+            .Include(static v => v.Instance)
+                .ThenInclude(static i => i!.Node)
+            .Where(static v => v.State == "Cached"
+                               && v.SyncedGeneration > 0
+                               && v.SyncedGeneration == v.Generation
+                               && v.LeaseNodeId == null
+                               && v.Instance != null
+                               && v.Instance.State == OpenSandbox.Abstractions.SandboxStateNames.Stopped)
+            .ToListAsync(cancellationToken);
+
+        var eligible = cachedVolumes
+            .Where(v => opts.S3.HibernateToS3Pools.Any(p => string.Equals(p, v.Pool, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        foreach (var nodeGroup in eligible.GroupBy(static v => v.Instance!.NodeId))
+        {
+            var ordered = nodeGroup
+                .OrderBy(static v => v.Instance!.LastActivityAt)
+                .ThenBy(static v => v.LastSyncedAt ?? v.UpdatedAt)
+                .ToList();
+
+            var remaining = ordered.Count;
+            foreach (var volume in ordered)
+            {
+                var syncTime = volume.LastSyncedAt ?? volume.UpdatedAt;
+                var expiredByAge = maxAgeMinutes > 0 && syncTime.AddMinutes(maxAgeMinutes) <= now;
+                var exceededCount = maxPerNode > 0 && remaining > maxPerNode;
+                if (!expiredByAge && !exceededCount)
+                {
+                    continue;
+                }
+
+                var instance = volume.Instance!;
+                var node = instance.Node;
+                if (node == null)
+                {
+                    continue;
+                }
+
+                var token = string.IsNullOrWhiteSpace(node.ApiTokenCipherText)
+                    ? string.Empty
+                    : secrets.UnprotectNodeToken(node.ApiTokenCipherText);
+
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(instance.SandboxId))
+                    {
+                        await gateway.DeleteSandboxAsync(node.BaseUrl, token, instance.SandboxId, cancellationToken);
+                    }
+
+                    await gateway.DeleteVolumeAsync(node.BaseUrl, token, volume.VolumeName, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Failed to LRU-evict cached volume {VolumeName} on node {NodeName}.", volume.VolumeName, node.Name);
+                    continue;
+                }
+
+                volume.State = "ArchivedOnly";
+                volume.EvictedAt = now;
+                volume.UpdatedAt = now;
+                instance.SandboxId = string.Empty;
+                instance.ContainerId = null;
+                instance.StatusReason = "evicted_to_s3";
+                instance.UpdatedAt = now;
+                remaining--;
+
+                await db.SaveChangesAsync(cancellationToken);
+                await audit.WriteAsync(
+                    instance.TenantId,
+                    "system:lifecycle",
+                    "System",
+                    "volume.lru_evict",
+                    "SandboxVolume",
+                    volume.VolumeName,
+                    true,
+                    $"node={node.Name}, gen={volume.SyncedGeneration}, reason={(expiredByAge ? "age" : "count")}",
+                    cancellationToken);
+            }
+        }
     }
 }

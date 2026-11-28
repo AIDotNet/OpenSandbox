@@ -779,6 +779,126 @@ public sealed class ControlPlaneEndToEndTests
         Assert.Single(fakeGateway.PullS3Calls);
     }
 
+    [Fact]
+    public async Task FreePool_LruEvictsOldestCachedVolume_AndRehydratesFromS3WithPersistedThrottle()
+    {
+        var fakeGateway = new FakeNodeGateway();
+        using var proxyHandler = new StubProxyMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+
+        await using var harness = await TestControlPlaneHarness.CreateAsync(
+            fakeGateway,
+            proxyHandler,
+            configureOptions: o =>
+            {
+                o.S3.Enabled = true;
+                o.S3.Endpoint = "http://s3.internal:9000";
+                o.S3.Bucket = "octopus-cloud";
+                o.S3.AccessKeyId = "ak";
+                o.S3.SecretAccessKey = "sk";
+                o.S3.HibernateToS3Pools = ["free"];
+                o.VolumeEviction.Enabled = true;
+                o.VolumeEviction.MaxCachedVolumesPerNode = 1;
+                o.VolumeEviction.MaxCachedVolumeAgeMinutes = 0;
+            });
+        var client = harness.Client;
+
+        var node1 = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "node-lru-1",
+            BaseUrl = "http://lru-1.internal:5237",
+            ApiToken = "tok-1",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free" },
+            CapacityCpu = "8",
+            CapacityMemory = "16Gi",
+            MaxSandboxes = 4
+        });
+        var node1Id = node1.GetProperty("id").GetGuid();
+
+        var tenant = await PostAndReadJsonAsync(client, "/api/v1/tenants", AdminKey, new CreateTenantRequest
+        {
+            Slug = "lru-tenant",
+            Name = "LRU Tenant",
+            AllowNeverExpires = true
+        });
+        var tenantId = tenant.GetProperty("id").GetGuid();
+        var devKey = (await PostAndReadJsonAsync(client, $"/api/v1/tenants/{tenantId}/api-keys", AdminKey, new CreateApiKeyRequest
+        {
+            Name = "lru-dev",
+            Role = "Developer"
+        })).GetProperty("apiKey").GetString()!;
+
+        // 1. Create two free instances on node-lru-1 with managed volumes
+        var inst1 = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-old",
+            Slug = "octo-old",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "2000m",
+            Memory = "4Gi",
+            Pool = "free",
+            ManagedVolumeSizeGb = 20,
+            ManagedVolumeMountPath = "/home/octo",
+            ManagedVolumeName = "vol-old",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" },
+            PreferredNodeId = node1Id
+        });
+        var inst1Id = inst1.GetProperty("id").GetGuid();
+
+        // Throttle inst1 to 2 Mbps while running
+        var throttled = await PostAndReadJsonAsync(client, $"/api/v1/instances/{inst1Id}/throttle", devKey, new ThrottleInstanceRequest
+        {
+            BandwidthMbps = 2
+        });
+        Assert.Equal(2, throttled.GetProperty("throttledMbps").GetInt32());
+        Assert.Single(fakeGateway.ThrottleCalls);
+        Assert.Equal(2, fakeGateway.ThrottleCalls[0].BandwidthMbps);
+
+        var inst2 = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-new",
+            Slug = "octo-new",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "2000m",
+            Memory = "4Gi",
+            Pool = "free",
+            ManagedVolumeSizeGb = 20,
+            ManagedVolumeMountPath = "/home/octo",
+            ManagedVolumeName = "vol-new",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" },
+            PreferredNodeId = node1Id
+        });
+        var inst2Id = inst2.GetProperty("id").GetGuid();
+
+        // Stop both -> both push to S3 and enter Cached state
+        _ = await PostAndReadJsonAsync(client, $"/api/v1/instances/{inst1Id}/stop", devKey, new { });
+        _ = await PostAndReadJsonAsync(client, $"/api/v1/instances/{inst2Id}/stop", devKey, new { });
+        await harness.ForceLastActivityAsync(inst1Id, DateTimeOffset.UtcNow.AddHours(-3));
+        await harness.ForceLastActivityAsync(inst2Id, DateTimeOffset.UtcNow.AddMinutes(-5));
+
+        // 2. Lifecycle sweep enforces MaxCachedVolumesPerNode=1 -> evicts oldest (vol-old), keeps newest (vol-new)
+        await harness.RunLifecycleSweepAsync();
+
+        var afterEvict1 = await GetJsonAsync(client, $"/api/v1/instances/{inst1Id}", devKey);
+        var afterEvict2 = await GetJsonAsync(client, $"/api/v1/instances/{inst2Id}", devKey);
+        Assert.Equal("ArchivedOnly", afterEvict1.GetProperty("volume").GetProperty("state").GetString());
+        Assert.Equal("evicted_to_s3", afterEvict1.GetProperty("statusReason").GetString());
+        Assert.Equal("Cached", afterEvict2.GetProperty("volume").GetProperty("state").GetString());
+        Assert.Single(fakeGateway.DeletedVolumes);
+        Assert.Equal("vol-old", fakeGateway.DeletedVolumes[0].VolumeId);
+
+        // 3. Starting evicted instance rehydrates from S3 (even on same node) and re-applies persisted 2 Mbps throttle!
+        var rehydrated = await PostAndReadJsonAsync(client, $"/api/v1/instances/{inst1Id}/start", devKey, new { });
+        Assert.Equal("Running", rehydrated.GetProperty("state").GetString());
+        Assert.Equal("Attached", rehydrated.GetProperty("volume").GetProperty("state").GetString());
+        Assert.Single(fakeGateway.PullS3Calls);
+        Assert.Equal("vol-old", fakeGateway.PullS3Calls[0].VolumeId);
+        Assert.Equal(2, fakeGateway.ThrottleCalls.Count);
+        Assert.Equal(2, fakeGateway.ThrottleCalls[1].BandwidthMbps);
+    }
+
     private static async Task<JsonElement> PostAndReadJsonAsync(HttpClient client, string path, string apiKey, object body)
     {
         using var resp = await SendJsonAsync(client, HttpMethod.Post, path, apiKey, body);
@@ -954,6 +1074,7 @@ public sealed class ControlPlaneEndToEndTests
         public List<(string BaseUrl, string VolumeId, PushVolumeS3Request Request)> PushS3Calls { get; } = [];
         public List<(string BaseUrl, string VolumeId, PullVolumeS3Request Request)> PullS3Calls { get; } = [];
         public List<(string BaseUrl, string VolumeId)> DeletedVolumes { get; } = [];
+        public List<(string BaseUrl, string SandboxId, int? BandwidthMbps)> ThrottleCalls { get; } = [];
 
         public Task<bool> PingAsync(string baseUrl, string apiToken, CancellationToken cancellationToken)
             => Task.FromResult(true);
@@ -1021,6 +1142,17 @@ public sealed class ControlPlaneEndToEndTests
         {
             UpdateResourcesCount++;
             return Task.FromResult<SandboxInfoResponse?>(new SandboxInfoResponse { Id = sandboxId, Status = new SandboxStatus { State = "Running" } });
+        }
+
+        public Task<ThrottleSandboxResponse?> ThrottleSandboxAsync(string baseUrl, string apiToken, string sandboxId, ThrottleSandboxRequest request, CancellationToken cancellationToken)
+        {
+            ThrottleCalls.Add((baseUrl, sandboxId, request.BandwidthMbps));
+            return Task.FromResult<ThrottleSandboxResponse?>(new ThrottleSandboxResponse
+            {
+                SandboxId = sandboxId,
+                BandwidthMbps = request.BandwidthMbps is > 0 ? request.BandwidthMbps : null,
+                AppliedOnHost = true
+            });
         }
 
         public Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)

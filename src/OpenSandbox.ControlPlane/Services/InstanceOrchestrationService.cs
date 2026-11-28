@@ -450,7 +450,10 @@ public sealed class InstanceOrchestrationService(
             await EnforceTenantQuotaAsync(tenant, instance.CpuMillis, instance.MemoryMiB, 0, neverExpires: false, cancellationToken);
 
             var volume = instance.Volume;
-            var canHotStart = node.Status == NodeStatus.Active
+            var isArchivedOnly = string.Equals(volume?.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase);
+            var canHotStart = !isArchivedOnly
+                && !string.IsNullOrWhiteSpace(instance.SandboxId)
+                && node.Status == NodeStatus.Active
                 && node.HealthStatus != NodeHealthStatus.Unhealthy
                 && HasNodeCapacityForWake(node, instance);
 
@@ -491,6 +494,14 @@ public sealed class InstanceOrchestrationService(
                 volume.LeaseNodeId = node.Id;
                 volume.State = "Attached";
                 volume.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+
+            // Docker cannot mutate container environment variables on an in-place start; when startRequest carries
+            // EnvOverrides (for example a freshly minted OCTOPUS_ENROLL_TOKEN after >30d hibernation), recreate the
+            // container layer on the same node while preserving its managed volume intact.
+            if (startRequest?.EnvOverrides is { Count: > 0 })
+            {
+                return await RecreateContainerInPlaceOnSameNodeAsync(caller, instance, tenant, node, token, volume, startRequest.EnvOverrides, cancellationToken);
             }
         }
 
@@ -540,9 +551,66 @@ public sealed class InstanceOrchestrationService(
             await HibernateVolumeToS3IfEligibleAsync(instance, node, token, cancellationToken);
         }
 
+        if (isStart && instance.ThrottledMbps is > 0 && nowConsumingCompute)
+        {
+            try
+            {
+                await nodeGateway.ThrottleSandboxAsync(
+                    node.BaseUrl,
+                    token,
+                    instance.SandboxId,
+                    new ThrottleSandboxRequest { BandwidthMbps = instance.ThrottledMbps },
+                    cancellationToken);
+            }
+            catch
+            {
+            }
+        }
+
         await dbContext.SaveChangesAsync(cancellationToken);
 
         await auditLog.WriteAsync(instance.TenantId, caller.ActorName, caller.Role.ToString(), $"instance.{action}", "SandboxInstance", instance.Id.ToString(), true, null, cancellationToken);
+        return instance;
+    }
+
+    public async Task<SandboxInstance> ThrottleInstanceAsync(
+        CallerIdentity caller,
+        Guid instanceId,
+        ThrottleInstanceRequest request,
+        CancellationToken cancellationToken)
+    {
+        EnsureCanMutate(caller);
+        ArgumentNullException.ThrowIfNull(request);
+
+        var instance = await GetAuthorizedInstanceAsync(caller, instanceId, cancellationToken);
+        int? targetMbps = request.BandwidthMbps is > 0 ? request.BandwidthMbps.Value : null;
+
+        if (SandboxStateNames.ConsumesComputeCapacity(instance.State) && !string.IsNullOrWhiteSpace(instance.SandboxId))
+        {
+            var (node, token) = ResolveNodeConnection(instance);
+            await nodeGateway.ThrottleSandboxAsync(
+                node.BaseUrl,
+                token,
+                instance.SandboxId,
+                new ThrottleSandboxRequest { BandwidthMbps = targetMbps },
+                cancellationToken);
+        }
+
+        instance.ThrottledMbps = targetMbps;
+        instance.UpdatedAt = DateTimeOffset.UtcNow;
+        await dbContext.SaveChangesAsync(cancellationToken);
+
+        await auditLog.WriteAsync(
+            instance.TenantId,
+            caller.ActorName,
+            caller.Role.ToString(),
+            "instance.throttle",
+            "SandboxInstance",
+            instance.Id.ToString(),
+            true,
+            targetMbps.HasValue ? $"bandwidthMbps={targetMbps.Value}" : "unthrottled",
+            cancellationToken);
+
         return instance;
     }
 
@@ -586,6 +654,139 @@ public sealed class InstanceOrchestrationService(
         volume.UpdatedAt = DateTimeOffset.UtcNow;
     }
 
+    private async Task<SandboxInstance> RecreateContainerInPlaceOnSameNodeAsync(
+        CallerIdentity caller,
+        SandboxInstance instance,
+        Tenant tenant,
+        SandboxNode node,
+        string nodeToken,
+        SandboxVolume? volume,
+        IReadOnlyDictionary<string, string> envOverrides,
+        CancellationToken cancellationToken)
+    {
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(instance.EncryptedEnvJson))
+        {
+            var plainEnv = DeserializeOrDefault<Dictionary<string, string>>(secretProtection.UnprotectSecrets(instance.EncryptedEnvJson));
+            if (plainEnv != null)
+            {
+                foreach (var (k, v) in plainEnv)
+                {
+                    env[k] = v;
+                }
+            }
+        }
+
+        foreach (var (k, v) in envOverrides)
+        {
+            env[k] = v;
+        }
+
+        var entrypoint = DeserializeOrDefault<List<string>>(instance.EntrypointJson);
+        List<VolumeSpec>? volumes = null;
+        if (volume != null)
+        {
+            volumes =
+            [
+                new VolumeSpec
+                {
+                    Name = volume.VolumeName,
+                    MountPath = volume.MountPath,
+                    Managed = new ManagedVolume
+                    {
+                        Name = volume.VolumeName,
+                        SizeGb = volume.SizeGb,
+                        S3SyncPolicy = IsPaidPool(instance) ? "periodic" : "on-stop"
+                    }
+                }
+            ];
+        }
+
+        var oldSandboxId = instance.SandboxId;
+        if (!string.IsNullOrWhiteSpace(oldSandboxId))
+        {
+            try
+            {
+                await nodeGateway.DeleteSandboxAsync(node.BaseUrl, nodeToken, oldSandboxId, cancellationToken);
+            }
+            catch
+            {
+            }
+        }
+
+        var createReq = new CreateSandboxRequest
+        {
+            Image = new ImageSpec { Uri = instance.Image },
+            Entrypoint = entrypoint is { Count: > 0 } ? entrypoint : null,
+            Timeout = instance.NeverExpires ? 0 : 3600,
+            NeverExpires = instance.NeverExpires,
+            ResourceLimits = new ResourceLimits
+            {
+                Cpu = ResourceQuantityParser.FormatCpuMillis(instance.CpuMillis),
+                Memory = ResourceQuantityParser.FormatMemoryMiB(instance.MemoryMiB),
+                PidsLimit = instance.PidsLimit,
+                StorageSize = instance.StorageSize
+            },
+            Runtime = instance.Runtime,
+            RestartPolicy = instance.RestartPolicy,
+            Volumes = volumes,
+            Env = env.Count > 0 ? env : null,
+            NetworkPolicy = new NetworkPolicy { DefaultAction = instance.NetworkPolicyAction },
+            Metadata = new Dictionary<string, string>
+            {
+                ["tenantId"] = tenant.Id.ToString(),
+                ["tenantSlug"] = tenant.Slug,
+                ["instanceSlug"] = instance.Slug,
+                ["managedBy"] = "opensandbox-controlplane"
+            }
+        };
+
+        var created = await nodeGateway.CreateSandboxAsync(node.BaseUrl, nodeToken, createReq, cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+
+        node.ActiveSandboxes += 1;
+        node.AllocatedCpuMillis += instance.CpuMillis;
+        node.AllocatedMemoryMiB += instance.MemoryMiB;
+
+        instance.SandboxId = created.Id;
+        instance.ContainerId = created.ContainerId;
+        instance.State = created.Status?.State ?? SandboxStateNames.Running;
+        instance.StatusReason = "started_with_env_overrides";
+        instance.StatusMessage = "Recreated container on same node with updated environment overrides.";
+        instance.LastActivityAt = now;
+        instance.UpdatedAt = now;
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+
+        if (instance.ThrottledMbps is > 0)
+        {
+            try
+            {
+                await nodeGateway.ThrottleSandboxAsync(
+                    node.BaseUrl,
+                    nodeToken,
+                    instance.SandboxId,
+                    new ThrottleSandboxRequest { BandwidthMbps = instance.ThrottledMbps },
+                    cancellationToken);
+            }
+            catch
+            {
+            }
+        }
+
+        previewRouting.SetRoute(new CachedPreviewRoute(
+            instance.Id,
+            instance.Slug,
+            instance.TenantId,
+            node.Id,
+            node.BaseUrl,
+            node.ApiTokenCipherText,
+            instance.SandboxId));
+
+        await auditLog.WriteAsync(instance.TenantId, caller.ActorName, caller.Role.ToString(), "instance.start", "SandboxInstance", instance.Id.ToString(), true, "env_overrides", cancellationToken);
+        return instance;
+    }
+
     private async Task<SandboxInstance> ColdWakeInstanceOnAnotherNodeAsync(
         CallerIdentity caller,
         SandboxInstance instance,
@@ -604,7 +805,10 @@ public sealed class InstanceOrchestrationService(
         }
 
         var allNodes = await dbContext.Nodes.ToListAsync(cancellationToken);
-        var candidateNodes = allNodes.Where(n => n.Id != originalNode.Id).ToList();
+        var isArchivedOnly = string.Equals(volume.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase);
+        var candidateNodes = isArchivedOnly
+            ? allNodes
+            : allNodes.Where(n => n.Id != originalNode.Id).ToList();
         var selector = DeserializeOrDefault<Dictionary<string, string>>(instance.NodeSelectorJson);
         if ((selector == null || selector.Count == 0) && !string.IsNullOrWhiteSpace(instance.Pool))
         {
@@ -742,9 +946,26 @@ public sealed class InstanceOrchestrationService(
 
         volume.LeaseNodeId = targetNode.Id;
         volume.State = "Attached";
+        volume.EvictedAt = null;
         volume.UpdatedAt = now;
 
         await dbContext.SaveChangesAsync(cancellationToken);
+
+        if (instance.ThrottledMbps is > 0)
+        {
+            try
+            {
+                await nodeGateway.ThrottleSandboxAsync(
+                    targetNode.BaseUrl,
+                    targetToken,
+                    instance.SandboxId,
+                    new ThrottleSandboxRequest { BandwidthMbps = instance.ThrottledMbps },
+                    cancellationToken);
+            }
+            catch
+            {
+            }
+        }
 
         previewRouting.SetRoute(new CachedPreviewRoute(
             instance.Id,

@@ -22,6 +22,7 @@ public interface ISandboxNodeGateway
     Task<SandboxInfoResponse?> StopSandboxAsync(string baseUrl, string apiToken, string sandboxId, int timeoutSeconds, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> StartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> UpdateSandboxResourcesAsync(string baseUrl, string apiToken, string sandboxId, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken);
+    Task<ThrottleSandboxResponse?> ThrottleSandboxAsync(string baseUrl, string apiToken, string sandboxId, ThrottleSandboxRequest request, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<CreateSandboxSnapshotResponse?> CreateSnapshotAsync(string baseUrl, string apiToken, string sandboxId, CreateSandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task DeleteSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
@@ -203,6 +204,25 @@ public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory)
 
         await EnsureSuccessAsync(response, "Update sandbox resources", cancellationToken);
         return await response.Content.ReadFromJsonAsync<SandboxInfoResponse>(JsonOptions, cancellationToken);
+    }
+
+    public async Task<ThrottleSandboxResponse?> ThrottleSandboxAsync(
+        string baseUrl,
+        string apiToken,
+        string sandboxId,
+        ThrottleSandboxRequest request,
+        CancellationToken cancellationToken)
+    {
+        using var httpRequest = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/sandboxes/{Uri.EscapeDataString(sandboxId)}/throttle"), apiToken, request);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(response, "Throttle sandbox", cancellationToken);
+        return await response.Content.ReadFromJsonAsync<ThrottleSandboxResponse>(JsonOptions, cancellationToken);
     }
 
     public Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)

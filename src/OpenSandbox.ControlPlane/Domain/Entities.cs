@@ -162,6 +162,7 @@ public sealed class SandboxInstance
     public string? RestartPolicy { get; set; }
     public long? PidsLimit { get; set; }
     public string? StorageSize { get; set; }
+    public int? ThrottledMbps { get; set; }
     public int CpuMillis { get; set; }
     public long MemoryMiB { get; set; }
     public string NetworkPolicyAction { get; set; } = "Allow";
@@ -215,6 +216,7 @@ public sealed class SandboxVolume
     public string? S3SnapshotKey { get; set; }
     public string? S3SnapshotSha256 { get; set; }
     public DateTimeOffset? LastSyncedAt { get; set; }
+    public DateTimeOffset? EvictedAt { get; set; }
     public string State { get; set; } = "Attached";
 
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

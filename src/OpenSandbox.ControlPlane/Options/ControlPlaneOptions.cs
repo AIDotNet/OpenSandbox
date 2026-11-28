@@ -57,6 +57,27 @@ public sealed class ControlPlaneOptions
     public PreviewGatewayOptions Preview { get; set; } = new();
     public OidcAuthOptions Oidc { get; set; } = new();
     public S3StorageOptions S3 { get; set; } = new();
+    public VolumeCacheEvictionOptions VolumeEviction { get; set; } = new();
+}
+
+public sealed class VolumeCacheEvictionOptions
+{
+    /// <summary>
+    /// Enables LRU eviction of local cached free-pool volumes &amp; stopped containers that are durably synced to S3.
+    /// </summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Maximum number of local cached (hibernated + S3-synced) free-pool volumes retained per node before oldest are evicted.
+    /// Set &lt;= 0 to disable count-based eviction.
+    /// </summary>
+    public int MaxCachedVolumesPerNode { get; set; } = 100;
+
+    /// <summary>
+    /// Evict local cached free-pool volumes whose last sync is older than this age in minutes.
+    /// Set &lt;= 0 to disable age-based eviction.
+    /// </summary>
+    public int MaxCachedVolumeAgeMinutes { get; set; } = 7 * 24 * 60;
 }
 
 public sealed class S3StorageOptions
