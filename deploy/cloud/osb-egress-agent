@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# =============================================================================
+# osb-egress-agent — host-side residential egress reconciler
+# =============================================================================
+# Polls the Octopus server's desired-state feed and reconciles the host's
+# redsocks instances + nftables redirect rules through osb-egress. Runs as a
+# systemd timer every 60s, same deployment shape as the usage collector.
+#
+# Required env: OCTOPUS_SERVER_URL, CLOUD_INTERNAL_TOKEN
+# Optional env: DOCKER_SOCKET, EGRESS_STATE_DIR
+# =============================================================================
+set -uo pipefail
+
+: "${OCTOPUS_SERVER_URL:?OCTOPUS_SERVER_URL is required}"
+: "${CLOUD_INTERNAL_TOKEN:?CLOUD_INTERNAL_TOKEN is required}"
+
+DOCKER_SOCKET="${DOCKER_SOCKET:-/var/run/docker.sock}"
+STATE_DIR="${EGRESS_STATE_DIR:-/etc/opensandbox/egress}"
+mkdir -p "$STATE_DIR"
+
+docker_api() {
+  curl -fsS --unix-socket "${DOCKER_SOCKET}" "http://localhost/v1.44$1" 2>/dev/null
+}
+
+FEED="$(curl -fsS -H "Authorization: Bearer ${CLOUD_INTERNAL_TOKEN}" \
+  "${OCTOPUS_SERVER_URL%/}/v1/internal/cloud/egress-assignments" 2>/dev/null)" || exit 0
+
+declare -A DESIRED_URL=()   # machineId -> proxy url (empty means redirect absent)
+declare -A SEEN_MACHINE=()
+
+COUNT="$(echo "${FEED}" | jq -r '.items | length' 2>/dev/null || echo 0)"
+for i in $(seq 0 $(( COUNT - 1 )) 2>/dev/null); do
+  [ "$COUNT" -gt 0 ] 2>/dev/null || break
+  MACHINE_ID="$(echo "${FEED}" | jq -r ".items[$i].machineId // empty")"
+  PROXY_URL="$(echo "${FEED}" | jq -r ".items[$i].proxyUrl // empty")"
+  [ -n "$MACHINE_ID" ] || continue
+  DESIRED_URL["$MACHINE_ID"]="$PROXY_URL"
+  SEEN_MACHINE["$MACHINE_ID"]=1
+done
+
+# map machine ids to running containers on this node
+CONTAINERS_JSON="$(docker_api '/containers/json?filters=%7B%22label%22%3A%5B%22opensandbox.managed%3Dtrue%22%5D%7D')" || exit 0
+for cid in $(echo "${CONTAINERS_JSON}" | jq -r '.[].Id' 2>/dev/null); do
+  INSPECT="$(docker_api "/containers/${cid}/json")"
+  [ -n "${INSPECT}" ] || continue
+  MACHINE_ID="$(echo "${INSPECT}" | jq -r '(.Config.Env // [])[] | select(startswith("OCTOPUS_MACHINE_ID=")) | sub("^OCTOPUS_MACHINE_ID=";"")' | head -n 1)"
+  [ -n "$MACHINE_ID" ] || continue
+  CTR_NAME="$(echo "${INSPECT}" | jq -r '.Name // ""' | sed 's#^/##')"
+  CTR_IP="$(echo "${INSPECT}" | jq -r '.NetworkSettings.IPAddress // ""' | head -n 1)"
+  if [ -z "$CTR_IP" ]; then
+    CTR_IP="$(echo "${INSPECT}" | jq -r '[(.NetworkSettings.Networks // {})[] | .IPAddress // ""] | map(select(. != "")) | .[0] // ""')"
+  fi
+  [ -n "$CTR_IP" ] || continue
+  [ -n "${SEEN_MACHINE[$MACHINE_ID]:-}" ] || continue
+
+  DESIRED="${DESIRED_URL[$MACHINE_ID]:-}"
+  SAFE="$(echo -n "$CTR_NAME" | tr -cd 'a-zA-Z0-9_-' | head -c 40)"
+  CURRENT=""
+  [ -f "$STATE_DIR/${SAFE}.url" ] && CURRENT="$(cat "$STATE_DIR/${SAFE}.url")"
+
+  PIDFILE="$STATE_DIR/${SAFE}.pid"
+  REDIR_ALIVE=0
+  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+    REDIR_ALIVE=1
+  fi
+
+  if [ -n "$DESIRED" ] && { [ "$CURRENT" != "$DESIRED" ] || [ "$REDIR_ALIVE" = "0" ]; }; then
+    /usr/local/bin/osb-egress apply "$CTR_NAME" "$CTR_IP" "$DESIRED" \
+      && echo "[egress-agent] applied $CTR_NAME ($MACHINE_ID)" >&2
+  elif [ -z "$DESIRED" ] && [ -n "$CURRENT" ]; then
+    /usr/local/bin/osb-egress remove "$CTR_NAME" "$CTR_IP" \
+      && echo "[egress-agent] removed $CTR_NAME ($MACHINE_ID)" >&2
+  fi
+done
+
+# reconcile orphans: state files whose containers are gone entirely
+for ipfile in "$STATE_DIR"/*.ip; do
+  [ -e "$ipfile" ] || continue
+  SAFE="$(basename "$ipfile" .ip)"
+  if ! echo "${CONTAINERS_JSON}" | jq -r '.[].Names[0]' 2>/dev/null | sed 's#^/##' | tr -cd 'a-zA-Z0-9_-\n' | grep -qx "$SAFE"; then
+    /usr/local/bin/osb-egress remove "$SAFE" "$(cat "$ipfile")" \
+      && echo "[egress-agent] cleaned orphan $SAFE" >&2
+  fi
+done

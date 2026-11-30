@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# =============================================================================
+# osb-egress — per-container residential egress redirect manager
+# =============================================================================
+# Redirects all outbound TCP traffic of one sandbox container through an
+# upstream SOCKS5 proxy (socks5h://user:pass@host:port) using a dedicated
+# redsocks instance and nftables REDIRECT rules with a per-container byte
+# counter (read by usage-collector.sh for residential traffic metering).
+#
+#   osb-egress apply  <container-name> <container-ip> <socks5h-url>
+#   osb-egress remove <container-name> <container-ip>
+#
+# Idempotent: apply regenerates config and replaces rules; remove is a no-op
+# when nothing exists. Requires: redsocks, nft, systemd-run.
+# =============================================================================
+set -euo pipefail
+
+STATE_DIR=/etc/opensandbox/egress
+EXEMPTIONS_FILE=/etc/opensandbox/egress-exemptions
+NFT_TABLE=osb_egress
+
+log() { echo "[osb-egress] $*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+sanitize() { echo -n "$1" | tr -cd 'a-zA-Z0-9_-' | head -c 40; }
+
+# stable per-container redsocks port in 31000-46999
+port_for() {
+    local hash
+    hash=$(echo -n "$1" | cksum | awk '{print $1}')
+    echo $(( 31000 + (hash % 16000) ))
+}
+
+ensure_table() {
+    nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && return 0
+    nft -f - <<EOF
+table inet $NFT_TABLE {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+    }
+}
+EOF
+}
+
+parse_url() {
+    # socks5h://user:pass@host:port -> sets P_USER P_PASS P_HOST P_PORT
+    local url="$1"
+    url="${url#socks5h://}"; url="${url#socks5://}"
+    local creds="${url%@*}"
+    local hostport="${url##*@}"
+    P_USER="${creds%%:*}"
+    P_PASS="${creds#*:}"
+    P_HOST="${hostport%%:*}"
+    P_PORT="${hostport##*:}"
+    P_PORT="${P_PORT%%/*}"
+    [ -n "$P_USER" ] && [ -n "$P_HOST" ] && [ -n "$P_PORT" ] || die "malformed proxy url"
+    [[ "$P_PORT" =~ ^[0-9]+$ ]] || die "bad proxy port"
+}
+
+build_exemption_expr() {
+    # comma-separated CIDR/IPv4 list for nft set-style match, includes the proxy host itself
+    local items="$1"
+    if [ -f "$EXEMPTIONS_FILE" ]; then
+        while IFS= read -r line; do
+            line="${line%%#*}"; line="$(echo -n "$line" | xargs)"
+            [ -n "$line" ] && items="$items,$line"
+        done < "$EXEMPTIONS_FILE"
+    fi
+    echo -n "$items"
+}
+
+cmd_apply() {
+    local container="$1" ip="$2" url="$3"
+    [ -n "$container" ] && [ -n "$url" ] || die "usage: osb-egress apply <container> <ip> <url>"
+    local name port unit conf counter
+    name=$(sanitize "$container")
+    port=$(port_for "$container")
+    unit="osb-redsocks-${name}"
+    counter="ct_$(echo -n "$name" | tr '-' '_')"
+    parse_url "$url"
+
+    mkdir -p "$STATE_DIR"
+
+    # (re)start the dedicated SOCKS redirector as a plain daemonized process.
+    # systemd-run transient units proved unreliable on the nodes' systemd version,
+    # so supervision is handled by osb-egress-agent's reconcile loop instead:
+    # re-apply is idempotent and restarts dead redirectors.
+    local pidfile="$STATE_DIR/${name}.pid"
+    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+        kill "$(cat "$pidfile")" 2>/dev/null || true
+        sleep 0.3
+    fi
+    nohup /usr/local/bin/osb-resi-redir.py "$port" "$P_HOST" "$P_PORT" "$P_USER" "$P_PASS" \
+        > "$STATE_DIR/${name}.log" 2>&1 &
+    echo $! > "$pidfile"
+    sleep 0.5
+    kill -0 "$(cat "$pidfile")" 2>/dev/null || die "redirector failed to start: $(tail -1 "$STATE_DIR/${name}.log" 2>/dev/null)"
+
+    ensure_table
+    # drop any previous redirect rule for this container ip (the named counter is kept
+    # across re-applies so cumulative metering survives)
+    remove_rules "$ip" 2>/dev/null || true
+
+    # named counter for metering
+    nft add counter inet "$NFT_TABLE" "$counter" 2>/dev/null || true
+
+    local exemptions
+    exemptions=$(build_exemption_expr "$P_HOST")
+    # redirect all container tcp except private/reserved ranges and exemption list
+    nft add rule inet "$NFT_TABLE" prerouting \
+        ip saddr "$ip" ip daddr != "{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4, $exemptions }" \
+        meta l4proto tcp counter name "$counter" redirect to :"$port" \
+        comment "$container"
+
+    echo "$ip" > "$STATE_DIR/${name}.ip"
+    echo "$url" > "$STATE_DIR/${name}.url"
+    chmod 600 "$STATE_DIR/${name}.url"
+    log "applied egress redirect for $container ($ip) via ${P_HOST}:${P_PORT} on local port $port"
+}
+
+remove_rules() {
+    local ip="$1" counter="${2:-}"
+    # remove every prerouting rule matching this source ip (by comment handle scan)
+    local handles
+    handles=$(nft -a list chain inet "$NFT_TABLE" prerouting 2>/dev/null \
+        | awk -v ip="$ip" '$0 ~ "ip saddr "ip" " {for(i=1;i<=NF;i++) if($i=="handle") print $(i+1)}')
+    for h in $handles; do
+        nft delete rule inet "$NFT_TABLE" prerouting handle "$h" 2>/dev/null || true
+    done
+}
+
+delete_counter() {
+    nft delete counter inet "$NFT_TABLE" "$1" 2>/dev/null || true
+}
+
+cmd_remove() {
+    local container="$1" ip="$2"
+    [ -n "$container" ] || die "usage: osb-egress remove <container> <ip>"
+    local name unit counter
+    name=$(sanitize "$container")
+    unit="osb-redsocks-${name}"
+    counter="ct_$(echo -n "$name" | tr '-' '_')"
+
+    if [ -f "$STATE_DIR/${name}.pid" ]; then
+        kill "$(cat "$STATE_DIR/${name}.pid")" 2>/dev/null || true
+    fi
+    # if ip not provided, fall back to recorded one
+    if [ -z "$ip" ] && [ -f "$STATE_DIR/${name}.ip" ]; then
+        ip=$(cat "$STATE_DIR/${name}.ip")
+    fi
+    if nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && [ -n "$ip" ]; then
+        remove_rules "$ip"
+        delete_counter "$counter"
+    fi
+    rm -f "$STATE_DIR/${name}.conf" "$STATE_DIR/${name}.ip" "$STATE_DIR/${name}.url" "$STATE_DIR/${name}.pid" "$STATE_DIR/${name}.log"
+    log "removed egress redirect for $container"
+}
+
+case "${1:-}" in
+    apply)  shift; cmd_apply "$@" ;;
+    remove) shift; cmd_remove "${1:-}" "${2:-}" ;;
+    *) die "usage: osb-egress apply|remove ..." ;;
+esac
