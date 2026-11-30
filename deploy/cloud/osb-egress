@@ -90,7 +90,7 @@ cmd_apply() {
         kill "$(cat "$pidfile")" 2>/dev/null || true
         sleep 0.3
     fi
-    nohup /usr/local/bin/osb-resi-redir.py "$port" "$P_HOST" "$P_PORT" "$P_USER" "$P_PASS" \
+    nohup /usr/local/bin/osb-resi-redir.py "$port" "$P_HOST" "$P_PORT" "$P_USER" "$P_PASS" "$STATE_DIR/${name}.bytes" \
         > "$STATE_DIR/${name}.log" 2>&1 &
     echo $! > "$pidfile"
     sleep 0.5

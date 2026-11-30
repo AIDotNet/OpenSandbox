@@ -45,17 +45,11 @@ CONTAINER_IDS="$(echo "${CONTAINERS_JSON}" | jq -r '.[].Id')"
 ITEMS_JSON='[]'
 NEW_CONTAINERS_STATE='{}'
 
-# Per-container residential egress byte counters live in the inet osb_egress
-# nftables table as named counters ct_<sanitized-container-name> (see osb-egress).
-declare -A RESI_COUNTERS=()
-if command -v nft >/dev/null 2>&1 && nft list table inet osb_egress >/dev/null 2>&1; then
-  while read -r cname cbytes; do
-    [[ -n "${cname}" ]] && RESI_COUNTERS["${cname}"]="${cbytes}"
-  done < <(nft list table inet osb_egress 2>/dev/null | awk '
-    /counter ct_/ {name=$2; inblock=1}
-    inblock && /bytes/ {for(i=1;i<=NF;i++) if($i=="bytes") {print name, $(i+1); break}; inblock=0}
-' )
-fi
+# Per-container residential egress byte counters are written by each osb-resi-redir
+# process to <state-dir>/<sanitized-container-name>.bytes (cumulative since redirector
+# start; NAT-rule counters were dropped because netfilter only traverses NAT chains for
+# the first packet of a connection, which undercounts massively).
+EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-/etc/opensandbox/egress}"
 
 for cid in ${CONTAINER_IDS}; do
   INSPECT="$(docker_api "/containers/${cid}/json" 2>/dev/null || true)"
@@ -84,7 +78,11 @@ for cid in ${CONTAINER_IDS}; do
 
   CTR_NAME="$(echo "${INSPECT}" | jq -r '.Name // ""' | sed 's#^/##')"
   SANITIZED="$(echo -n "${CTR_NAME}" | tr -cd 'a-zA-Z0-9_-' | head -c 40)"
-  RESI_TOTAL="${RESI_COUNTERS[ct_${SANITIZED}]:-0}"
+  RESI_TOTAL=0
+  if [[ -f "${EGRESS_STATE_DIR}/${SANITIZED}.bytes" ]]; then
+    RESI_TOTAL="$(cat "${EGRESS_STATE_DIR}/${SANITIZED}.bytes" 2>/dev/null || echo 0)"
+    [[ "${RESI_TOTAL}" =~ ^[0-9]+$ ]] || RESI_TOTAL=0
+  fi
   PREV_RESI="$(echo "${PREV_STATE}" | jq -r --arg id "${cid}" '.containers[$id].resi // 0')"
   RESI_DELTA="$(( RESI_TOTAL >= PREV_RESI ? RESI_TOTAL - PREV_RESI : RESI_TOTAL ))"
 

@@ -5,8 +5,9 @@ Listens on a local port; for each redirected connection, recovers the original
 destination via SO_ORIGINAL_DST, opens a SOCKS5 user/pass-authenticated CONNECT
 tunnel through the upstream residential proxy, and pipes bytes both ways.
 
-Usage: osb-resi-redir.py <listen-port> <proxy-host> <proxy-port> <user> <pass>
+Usage: osb-resi-redir.py <listen-port> <proxy-host> <proxy-port> <user> <pass> [bytes-file]
 """
+import os
 import socket
 import struct
 import sys
@@ -28,6 +29,39 @@ def original_dst(conn):
     return ip, port
 
 
+class ByteCounter:
+    """Cumulative proxied bytes, flushed periodically to a state file for the
+    usage collector. Survives neither restarts nor re-applies; the collector
+    treats a decreased value as a reset (same as interface counters)."""
+
+    def __init__(self):
+        self.total = 0
+        self.lock = threading.Lock()
+
+    def add(self, n):
+        with self.lock:
+            self.total += n
+
+    def snapshot(self):
+        with self.lock:
+            return self.total
+
+
+COUNTER = ByteCounter()
+
+
+def flush_loop(path):
+    while True:
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(str(COUNTER.snapshot()))
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        threading.Event().wait(2)
+
+
 def pipe(src, dst):
     try:
         while True:
@@ -35,6 +69,7 @@ def pipe(src, dst):
             if not data:
                 break
             dst.sendall(data)
+            COUNTER.add(len(data))
     except OSError:
         pass
     finally:
@@ -112,6 +147,8 @@ def main():
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("0.0.0.0", port))
     listener.listen(128)
+    if len(sys.argv) > 6:
+        threading.Thread(target=flush_loop, args=(sys.argv[6],), daemon=True).start()
     log("osb-resi-redir listening on %d" % port)
     while True:
         client, peer = listener.accept()
