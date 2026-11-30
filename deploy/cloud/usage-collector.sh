@@ -45,6 +45,18 @@ CONTAINER_IDS="$(echo "${CONTAINERS_JSON}" | jq -r '.[].Id')"
 ITEMS_JSON='[]'
 NEW_CONTAINERS_STATE='{}'
 
+# Per-container residential egress byte counters live in the inet osb_egress
+# nftables table as named counters ct_<sanitized-container-name> (see osb-egress).
+declare -A RESI_COUNTERS=()
+if command -v nft >/dev/null 2>&1 && nft list table inet osb_egress >/dev/null 2>&1; then
+  while read -r cname cbytes; do
+    [[ -n "${cname}" ]] && RESI_COUNTERS["${cname}"]="${cbytes}"
+  done < <(nft list table inet osb_egress 2>/dev/null | awk '
+    /counter ct_/ {name=$2; inblock=1}
+    inblock && /bytes/ {for(i=1;i<=NF;i++) if($i=="bytes") {print name, $(i+1); break}; inblock=0}
+' )
+fi
+
 for cid in ${CONTAINER_IDS}; do
   INSPECT="$(docker_api "/containers/${cid}/json" 2>/dev/null || true)"
   [[ -z "${INSPECT}" ]] && continue
@@ -70,6 +82,12 @@ for cid in ${CONTAINER_IDS}; do
   TX_DELTA="$(( TX_TOTAL >= PREV_TX ? TX_TOTAL - PREV_TX : TX_TOTAL ))"
   CPU_DELTA="$(( CPU_SEC >= PREV_CPU ? CPU_SEC - PREV_CPU : CPU_SEC ))"
 
+  CTR_NAME="$(echo "${INSPECT}" | jq -r '.Name // ""' | sed 's#^/##')"
+  SANITIZED="$(echo -n "${CTR_NAME}" | tr -cd 'a-zA-Z0-9_-' | head -c 40)"
+  RESI_TOTAL="${RESI_COUNTERS[ct_${SANITIZED}]:-0}"
+  PREV_RESI="$(echo "${PREV_STATE}" | jq -r --arg id "${cid}" '.containers[$id].resi // 0')"
+  RESI_DELTA="$(( RESI_TOTAL >= PREV_RESI ? RESI_TOTAL - PREV_RESI : RESI_TOTAL ))"
+
   DISK_BYTES=0
   if [[ -n "${MACHINE_ID}" && -d "${VOLUME_ROOT}/octo-home-${MACHINE_ID}/data" ]]; then
     DISK_BYTES="$(du -sb "${VOLUME_ROOT}/octo-home-${MACHINE_ID}/data" 2>/dev/null | awk '{print $1}' || echo 0)"
@@ -80,7 +98,8 @@ for cid in ${CONTAINER_IDS}; do
     --argjson rx "${RX_TOTAL}" \
     --argjson tx "${TX_TOTAL}" \
     --argjson cpu "${CPU_SEC}" \
-    '.[$id] = {rx: $rx, tx: $tx, cpu: $cpu}')"
+    --argjson resi "${RESI_TOTAL}" \
+    '.[$id] = {rx: $rx, tx: $tx, cpu: $cpu, resi: $resi}')"
 
   ITEMS_JSON="$(echo "${ITEMS_JSON}" | jq \
     --arg machineId "${MACHINE_ID}" \
@@ -91,6 +110,7 @@ for cid in ${CONTAINER_IDS}; do
     --argjson txDelta "${TX_DELTA}" \
     --argjson cpuDelta "${CPU_DELTA}" \
     --argjson diskBytes "${DISK_BYTES}" \
+    --argjson resiDelta "${RESI_DELTA}" \
     '. + [{
       machineId: (if $machineId == "" then null else $machineId end),
       sandboxId: (if $sandboxId == "" then null else $sandboxId end),
@@ -99,7 +119,8 @@ for cid in ${CONTAINER_IDS}; do
       rxBytesDelta: $rxDelta,
       txBytesDelta: $txDelta,
       cpuSecondsDelta: $cpuDelta,
-      diskUsedBytes: $diskBytes
+      diskUsedBytes: $diskBytes,
+      residentialBytesDelta: $resiDelta
     }]')"
 done
 

@@ -39,7 +39,7 @@ log() { echo "[setup-node] $*"; }
 
 log "1/5 Installing base packages (xfsprogs, nftables, jq, curl, ca-certificates)..."
 apt-get update -qq
-apt-get install -y -qq xfsprogs nftables jq curl ca-certificates gnupg >/dev/null
+apt-get install -y -qq xfsprogs nftables jq curl ca-certificates gnupg redsocks >/dev/null
 
 if ! command -v docker >/dev/null 2>&1; then
   log "Docker not found; please install docker-ce before running setup-node.sh." >&2
@@ -101,6 +101,9 @@ fi
 
 mkdir -p /etc/nftables.d
 install -m 0644 "${SCRIPT_DIR}/nftables-osb-cloud.nft" /etc/nftables.d/opensandbox-cloud.nft
+install -m 0755 "${SCRIPT_DIR}/osb-egress" /usr/local/bin/osb-egress
+mkdir -p /etc/opensandbox/egress
+touch /etc/opensandbox/egress-exemptions
 nft -f /etc/nftables.d/opensandbox-cloud.nft
 
 if [[ -n "${ALLOWED_INTERNAL_CIDRS}" ]]; then
@@ -121,6 +124,7 @@ systemctl enable nftables >/dev/null 2>&1 || true
 
 log "5/5 Configuring usage collector..."
 install -m 0755 "${SCRIPT_DIR}/usage-collector.sh" /usr/local/bin/opensandbox-usage-collector.sh
+install -m 0755 "${SCRIPT_DIR}/osb-egress-agent" /usr/local/bin/osb-egress-agent
 if [[ -n "${OCTOPUS_SERVER_URL:-}" && -n "${CLOUD_INTERNAL_TOKEN:-}" ]]; then
   cat >/etc/opensandbox-usage-collector.env <<EOF
 OCTOPUS_SERVER_URL=${OCTOPUS_SERVER_URL}
@@ -155,6 +159,33 @@ WantedBy=timers.target
 EOF
 
   systemctl daemon-reload
+  cat >/etc/systemd/system/osb-egress-agent.service <<'EOF'
+[Unit]
+Description=OpenSandbox residential egress reconciler
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/opensandbox-usage-collector.env
+ExecStart=/usr/local/bin/osb-egress-agent
+EOF
+
+  cat >/etc/systemd/system/osb-egress-agent.timer <<'EOF'
+[Unit]
+Description=Reconcile residential egress redirects every 45s
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now osb-egress-agent.timer
+  log "Enabled osb-egress-agent.timer (45s interval)."
   systemctl enable --now opensandbox-usage-collector.timer
   log "Enabled opensandbox-usage-collector.timer (60s interval)."
 else
