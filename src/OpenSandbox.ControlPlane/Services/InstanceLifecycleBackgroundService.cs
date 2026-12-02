@@ -102,6 +102,24 @@ public sealed class InstanceLifecycleBackgroundService(
                     node.AllocatedMemoryMiB = Math.Max(0, node.AllocatedMemoryMiB - instance.MemoryMiB);
                 }
 
+                if (instance.Volume != null)
+                {
+                    // A LocalOnly volume has no S3 copy of its latest data: keep its lease and state so it is never
+                    // LRU-evicted (eviction only takes unleased "Cached" volumes).
+                    var localOnly = string.Equals(instance.Volume.State, "LocalOnly", StringComparison.OrdinalIgnoreCase);
+                    if (!localOnly)
+                    {
+                        instance.Volume.LeaseNodeId = null;
+                    }
+
+                    if (!localOnly && !string.Equals(instance.Volume.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase))
+                    {
+                        instance.Volume.State = "Cached";
+                    }
+
+                    instance.Volume.UpdatedAt = now;
+                }
+
                 var slug = instance.Slug;
                 var tenantId = instance.TenantId;
                 var instanceId = instance.Id;
@@ -185,24 +203,40 @@ public sealed class InstanceLifecycleBackgroundService(
         }
 
         var cachedVolumes = await db.Volumes
-            .Include(static v => v.Instance)
-                .ThenInclude(static i => i!.Node)
+            .Include(static v => v.CurrentNode)
             .Where(static v => v.State == "Cached"
                                && v.SyncedGeneration > 0
                                && v.SyncedGeneration == v.Generation
                                && v.LeaseNodeId == null
-                               && v.Instance != null
-                               && v.Instance.State == OpenSandbox.Abstractions.SandboxStateNames.Stopped)
+                               && v.CurrentNodeId != null)
             .ToListAsync(cancellationToken);
 
         var eligible = cachedVolumes
             .Where(v => opts.S3.HibernateToS3Pools.Any(p => string.Equals(p, v.Pool, StringComparison.OrdinalIgnoreCase)))
             .ToList();
 
-        foreach (var nodeGroup in eligible.GroupBy(static v => v.Instance!.NodeId))
+        if (eligible.Count == 0)
+        {
+            return;
+        }
+
+        var eligibleIds = eligible.Select(static v => v.Id).ToList();
+        var attachedInstances = await db.Instances
+            .Where(i => i.VolumeId != null && eligibleIds.Contains(i.VolumeId.Value) && i.State != OpenSandbox.Abstractions.SandboxStateNames.Deleted)
+            .ToListAsync(cancellationToken);
+        var instanceByVolumeId = attachedInstances
+            .GroupBy(static i => i.VolumeId!.Value)
+            .ToDictionary(static g => g.Key, static g => g.First());
+
+        var evictable = eligible
+            .Where(v => !instanceByVolumeId.TryGetValue(v.Id, out var inst)
+                        || string.Equals(inst.State, OpenSandbox.Abstractions.SandboxStateNames.Stopped, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        foreach (var nodeGroup in evictable.GroupBy(static v => v.CurrentNodeId!.Value))
         {
             var ordered = nodeGroup
-                .OrderBy(static v => v.Instance!.LastActivityAt)
+                .OrderBy(v => instanceByVolumeId.TryGetValue(v.Id, out var inst) ? inst.LastActivityAt : (v.LastSyncedAt ?? v.UpdatedAt))
                 .ThenBy(static v => v.LastSyncedAt ?? v.UpdatedAt)
                 .ToList();
 
@@ -217,12 +251,13 @@ public sealed class InstanceLifecycleBackgroundService(
                     continue;
                 }
 
-                var instance = volume.Instance!;
-                var node = instance.Node;
+                var node = volume.CurrentNode;
                 if (node == null)
                 {
                     continue;
                 }
+
+                instanceByVolumeId.TryGetValue(volume.Id, out var instance);
 
                 var token = string.IsNullOrWhiteSpace(node.ApiTokenCipherText)
                     ? string.Empty
@@ -230,7 +265,7 @@ public sealed class InstanceLifecycleBackgroundService(
 
                 try
                 {
-                    if (!string.IsNullOrWhiteSpace(instance.SandboxId))
+                    if (instance != null && !string.IsNullOrWhiteSpace(instance.SandboxId))
                     {
                         await gateway.DeleteSandboxAsync(node.BaseUrl, token, instance.SandboxId, cancellationToken);
                     }
@@ -244,17 +279,23 @@ public sealed class InstanceLifecycleBackgroundService(
                 }
 
                 volume.State = "ArchivedOnly";
+                volume.CurrentNodeId = null;
+                volume.CurrentNode = null;
                 volume.EvictedAt = now;
                 volume.UpdatedAt = now;
-                instance.SandboxId = string.Empty;
-                instance.ContainerId = null;
-                instance.StatusReason = "evicted_to_s3";
-                instance.UpdatedAt = now;
+                if (instance != null)
+                {
+                    instance.SandboxId = string.Empty;
+                    instance.ContainerId = null;
+                    instance.StatusReason = "evicted_to_s3";
+                    instance.UpdatedAt = now;
+                }
+
                 remaining--;
 
                 await db.SaveChangesAsync(cancellationToken);
                 await audit.WriteAsync(
-                    instance.TenantId,
+                    instance?.TenantId ?? volume.TenantId,
                     "system:lifecycle",
                     "System",
                     "volume.lru_evict",

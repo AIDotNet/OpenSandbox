@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http.Features;
 using OpenSandbox.Abstractions;
 using OpenSandbox.Abstractions.Services;
 using OpenSandbox.Contracts;
@@ -6,6 +7,8 @@ namespace OpenSandbox.Server.Endpoints;
 
 public static class VolumeEndpoints
 {
+    private const long MaxSingleVolumeFileBytes = 256L * 1024 * 1024;
+
     public static RouteGroupBuilder MapVolumeEndpoints(this RouteGroupBuilder v1)
     {
         v1.MapPost("/volumes", async (CreateVolumeRequest request, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
@@ -98,6 +101,82 @@ public static class VolumeEndpoints
                 FileCount = result.FileCount,
                 RestoredBytes = result.RestoredBytes,
                 RestoredAt = result.RestoredAt
+            });
+        });
+
+        v1.MapGet("/volumes/{volumeId}/files", async (string volumeId, string? path, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
+        {
+            var listed = await volumeManager.ListFilesAsync(volumeId, path, cancellationToken);
+            return Results.Ok(new VolumeFileListResponse
+            {
+                Path = listed.Path,
+                UsedBytes = listed.UsedBytes,
+                Entries = listed.Entries.Select(static e => new VolumeFileEntryDto
+                {
+                    Name = e.Name,
+                    Path = e.Path,
+                    IsDirectory = e.IsDirectory,
+                    SizeBytes = e.SizeBytes,
+                    ModifiedAt = e.ModifiedAt,
+                    IsSymlink = e.IsSymlink
+                }).ToList()
+            });
+        });
+
+        v1.MapGet("/volumes/{volumeId}/files/content", async (string volumeId, string path, HttpContext httpContext, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
+        {
+            var download = await volumeManager.OpenReadFileAsync(volumeId, path, cancellationToken);
+            httpContext.Response.Headers["X-File-Size"] = download.SizeBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return Results.File(
+                download.Content,
+                contentType: "application/octet-stream",
+                fileDownloadName: download.FileName,
+                lastModified: download.ModifiedAt,
+                enableRangeProcessing: false);
+        });
+
+        v1.MapPut("/volumes/{volumeId}/files/content", async (string volumeId, string path, long? maxVolumeBytes, HttpContext httpContext, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
+        {
+            if (httpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodyLimit)
+            {
+                bodyLimit.MaxRequestBodySize = MaxSingleVolumeFileBytes + (1024 * 1024);
+            }
+
+            var written = await volumeManager.WriteFileAsync(
+                volumeId,
+                path,
+                httpContext.Request.Body,
+                maxVolumeBytes,
+                MaxSingleVolumeFileBytes,
+                cancellationToken);
+            return Results.Ok(new VolumeFileWriteResponse
+            {
+                Path = written.Path,
+                SizeBytes = written.SizeBytes,
+                UsedBytes = written.UsedBytes
+            });
+        });
+
+        v1.MapPost("/volumes/{volumeId}/files/mkdir", async (string volumeId, VolumeCreateDirectoryRequest request, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
+        {
+            await volumeManager.CreateDirectoryAsync(volumeId, request.Path, cancellationToken);
+            return Results.NoContent();
+        });
+
+        v1.MapPost("/volumes/{volumeId}/files/rename", async (string volumeId, VolumeRenameRequest request, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
+        {
+            await volumeManager.RenameEntryAsync(volumeId, request.FromPath, request.ToPath, request.Overwrite, cancellationToken);
+            return Results.NoContent();
+        });
+
+        v1.MapDelete("/volumes/{volumeId}/files", async (string volumeId, string path, IManagedVolumeManager volumeManager, CancellationToken cancellationToken) =>
+        {
+            var deleted = await volumeManager.DeleteEntryAsync(volumeId, path, cancellationToken);
+            return Results.Ok(new VolumeFileDeleteResponse
+            {
+                Path = deleted.Path,
+                FreedBytes = deleted.FreedBytes,
+                UsedBytes = deleted.UsedBytes
             });
         });
 

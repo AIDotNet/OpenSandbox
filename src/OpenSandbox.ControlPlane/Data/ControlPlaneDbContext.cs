@@ -95,22 +95,31 @@ public sealed class ControlPlaneDbContext(DbContextOptions<ControlPlaneDbContext
             entity.Property(static x => x.EncryptedSecretsJson).HasColumnType("TEXT");
             entity.Property(static x => x.State).HasMaxLength(32);
             entity.Property(static x => x.CreatedBy).HasMaxLength(128);
+            entity.Property(static x => x.VolumeMountPath).HasMaxLength(256);
+            entity.HasIndex(static x => x.VolumeId);
             entity.HasOne(static x => x.Volume)
-                .WithOne(static x => x.Instance)
-                .HasForeignKey<SandboxVolume>(static x => x.InstanceId)
-                .OnDelete(DeleteBehavior.Cascade);
+                .WithMany()
+                .HasForeignKey(static x => x.VolumeId)
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<SandboxVolume>(entity =>
         {
             entity.HasIndex(static x => x.VolumeName).IsUnique();
-            entity.HasIndex(static x => x.InstanceId).IsUnique();
+            entity.HasIndex(static x => x.TenantId);
+            entity.HasIndex(static x => x.CurrentNodeId);
+            entity.HasIndex(static x => x.ExternalRef);
             entity.Property(static x => x.VolumeName).HasMaxLength(128);
+            entity.Property(static x => x.ExternalRef).HasMaxLength(128);
             entity.Property(static x => x.Pool).HasMaxLength(64);
             entity.Property(static x => x.MountPath).HasMaxLength(256);
             entity.Property(static x => x.S3SnapshotKey).HasMaxLength(512);
             entity.Property(static x => x.S3SnapshotSha256).HasMaxLength(128);
             entity.Property(static x => x.State).HasMaxLength(32);
+            entity.HasOne(static x => x.CurrentNode)
+                .WithMany()
+                .HasForeignKey(static x => x.CurrentNodeId)
+                .OnDelete(DeleteBehavior.SetNull);
         });
 
         modelBuilder.Entity<AuditLogEntry>(entity =>

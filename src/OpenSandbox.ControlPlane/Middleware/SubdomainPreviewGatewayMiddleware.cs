@@ -113,9 +113,13 @@ public sealed class SubdomainPreviewGatewayMiddleware(RequestDelegate next)
                 var node = trackedInstance.Node;
                 if (node == null
                     || node.HealthStatus == NodeHealthStatus.Unhealthy
-                    || node.ActiveSandboxes >= node.MaxSandboxes
-                    || (node.CapacityCpuMillis - node.AllocatedCpuMillis) < trackedInstance.CpuMillis
-                    || (node.CapacityMemoryMiB - node.AllocatedMemoryMiB) < trackedInstance.MemoryMiB)
+                    || !NodeScheduler.HasCapacity(
+                        node,
+                        trackedInstance.CpuMillis,
+                        trackedInstance.MemoryMiB,
+                        checkSandboxSlot: true,
+                        optionsAccessor.Value.CpuOvercommitRatio,
+                        optionsAccessor.Value.MemoryOvercommitRatio))
                 {
                     httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                     await httpContext.Response.WriteAsJsonAsync(new

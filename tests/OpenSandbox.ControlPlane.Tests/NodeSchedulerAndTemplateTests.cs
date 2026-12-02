@@ -84,10 +84,28 @@ public sealed class NodeSchedulerAndTemplateTests
         var gvisor = scheduler.SelectNode(nodes, new SchedulingRequest(500, 512, new Dictionary<string, string> { ["runtime"] = "gvisor" }));
         Assert.Equal("node-gvisor", gvisor.Name);
 
-        // Over-capacity throws SchedulingFailed conflict
-        var ex = Assert.Throws<SandboxConflictException>(() =>
+        // Default (8x overcommit) allows exceeding physical capacity up to 8x while picking the least-allocated node
+        var overcommitted = scheduler.SelectNode(nodes, new SchedulingRequest(20000, 32768, new Dictionary<string, string> { ["runtime"] = "docker" }));
+        Assert.Equal("node-idle", overcommitted.Name);
+
+        // Exceeding default 8x overcommit (node-idle has 4000m * 8 = 32000m) throws SchedulingFailed conflict
+        var exOverDefault = Assert.Throws<SandboxConflictException>(() =>
             scheduler.SelectNode(nodes, new SchedulingRequest(64000, 512)));
-        Assert.Equal("SchedulingFailed", ex.Code);
+        Assert.Equal("SchedulingFailed", exOverDefault.Code);
+
+        // Explicit 1:1 ratio enforces strict CPU/memory capacity and throws SchedulingFailed conflict
+        var exStrict = Assert.Throws<SandboxConflictException>(() =>
+            scheduler.SelectNode(nodes, new SchedulingRequest(4000, 512, new Dictionary<string, string> { ["runtime"] = "docker" }, CpuOvercommitRatio: 1.0, MemoryOvercommitRatio: 1.0)));
+        Assert.Equal("SchedulingFailed", exStrict.Code);
+
+        // Ratio <= 0 disables hard CPU/memory cap completely
+        var unlimited = scheduler.SelectNode(nodes, new SchedulingRequest(
+            64000,
+            131072,
+            new Dictionary<string, string> { ["runtime"] = "docker" },
+            CpuOvercommitRatio: 0,
+            MemoryOvercommitRatio: 0));
+        Assert.Equal("node-idle", unlimited.Name);
     }
 
     [Fact]

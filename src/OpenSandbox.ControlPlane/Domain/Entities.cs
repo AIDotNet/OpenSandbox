@@ -172,7 +172,10 @@ public sealed class SandboxInstance
     public string? EncryptedEnvJson { get; set; }
     public string? EncryptedSecretsJson { get; set; }
 
+    public Guid? VolumeId { get; set; }
     public SandboxVolume? Volume { get; set; }
+    public string? VolumeMountPath { get; set; }
+    public bool VolumeReadOnly { get; set; }
 
     public string State { get; set; } = "Creating";
     public string? StatusReason { get; set; }
@@ -189,17 +192,29 @@ public sealed class SandboxInstance
 public sealed class SandboxVolume
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TenantId { get; set; }
+    public Tenant? Tenant { get; set; }
+
     public string VolumeName { get; set; } = string.Empty;
 
-    public Guid InstanceId { get; set; }
-    public SandboxInstance? Instance { get; set; }
+    /// <summary>
+    /// Optional business-plane correlation identifier (for example Octopus Cloud storage ID <c>sto_...</c>).
+    /// </summary>
+    public string? ExternalRef { get; set; }
 
     public string Pool { get; set; } = "free";
     public string MountPath { get; set; } = "/home/octo";
     public int SizeGb { get; set; } = 20;
+    public long UsedBytes { get; set; }
 
     /// <summary>
-    /// Monotonically increasing write generation incremented on every S3 hibernation sync.
+    /// Node currently holding the local directory/cache for this volume; null when Detached or ArchivedOnly.
+    /// </summary>
+    public Guid? CurrentNodeId { get; set; }
+    public SandboxNode? CurrentNode { get; set; }
+
+    /// <summary>
+    /// Monotonically increasing write generation incremented on every S3 hibernation/archive sync.
     /// </summary>
     public long Generation { get; set; }
 
@@ -217,7 +232,7 @@ public sealed class SandboxVolume
     public string? S3SnapshotSha256 { get; set; }
     public DateTimeOffset? LastSyncedAt { get; set; }
     public DateTimeOffset? EvictedAt { get; set; }
-    public string State { get; set; } = "Attached";
+    public string State { get; set; } = "Detached";
 
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;

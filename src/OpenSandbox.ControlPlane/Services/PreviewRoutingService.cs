@@ -139,20 +139,37 @@ public sealed class PreviewRoutingService
             return false;
         }
 
+        // Unified parsing rule (design/cloud/01 §6.2.1): the first dash-separated segment, when purely
+        // numeric, is the port and the rest is the name; otherwise the whole label is the name and the
+        // port defaults to 8080. Names starting with digits are therefore not representable.
         var dashIndex = label.IndexOf('-');
-        if (dashIndex <= 0 || dashIndex >= label.Length - 1)
+        var firstSegment = dashIndex < 0 ? label : label[..dashIndex];
+
+        if (firstSegment.Length > 0 && firstSegment.All(char.IsAsciiDigit))
+        {
+            if (dashIndex < 0 || dashIndex >= label.Length - 1)
+            {
+                return false;
+            }
+
+            if (!int.TryParse(firstSegment, out var parsedPort) || parsedPort is < 1 or > 65535)
+            {
+                return false;
+            }
+
+            port = parsedPort;
+            instanceSlug = label[(dashIndex + 1)..];
+            return true;
+        }
+
+        if (label.All(char.IsAsciiDigit))
         {
             return false;
         }
 
-        if (!int.TryParse(label[..dashIndex], out var parsedPort) || parsedPort is < 1 or > 65535)
-        {
-            return false;
-        }
-
-        port = parsedPort;
-        instanceSlug = label[(dashIndex + 1)..];
-        return !string.IsNullOrWhiteSpace(instanceSlug);
+        port = 8080;
+        instanceSlug = label;
+        return true;
     }
 
     public bool TryAuthorizePreview(HttpContext httpContext, string instanceSlug, int port, string cookiePath)

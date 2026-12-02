@@ -106,6 +106,33 @@ public sealed class ServerAndProxyTests
     }
 
     [Fact]
+    public async Task CreateSandbox_ValidatesHostname()
+    {
+        var fakeRuntime = new FakeSandboxRuntime();
+        await using var app = await CreateTestServerAsync(fakeRuntime, subdomainBaseDomain: "preview.local");
+        var client = app.GetTestClient();
+
+        foreach (var bad in new[] { "-leading-hyphen", "trailing-hyphen-", "has_underscore", new string('a', 64) })
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/v1/sandboxes")
+            {
+                Content = JsonContent.Create(new CreateSandboxRequest { Image = new ImageSpec { Uri = "nginx:alpine" }, Hostname = bad })
+            };
+            req.Headers.Add("OPEN-SANDBOX-API-KEY", "test-secret");
+            var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+        }
+
+        using var okReq = new HttpRequestMessage(HttpMethod.Post, "/v1/sandboxes")
+        {
+            Content = JsonContent.Create(new CreateSandboxRequest { Image = new ImageSpec { Uri = "nginx:alpine" }, Hostname = "mauraahv8e" })
+        };
+        okReq.Headers.Add("OPEN-SANDBOX-API-KEY", "test-secret");
+        var okResp = await client.SendAsync(okReq);
+        Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+    }
+
+    [Fact]
     public async Task ServerPipeline_MapsDomainExceptionsToHttpStatusCodes_AndEnforcesAuth()
     {
         var fakeRuntime = new FakeSandboxRuntime();

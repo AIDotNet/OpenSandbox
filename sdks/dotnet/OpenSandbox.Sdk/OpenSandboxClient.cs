@@ -81,6 +81,7 @@ public sealed class OpenSandboxClient : IOpenSandboxClient
             volumes = request.Volumes,
             runtime = request.Runtime,
             restartPolicy = request.RestartPolicy,
+            hostname = request.Hostname,
             extensions = request.Extensions,
             networkPolicy = request.NetworkPolicy ?? new SandboxNetworkPolicy { DefaultAction = "Allow" }
         };

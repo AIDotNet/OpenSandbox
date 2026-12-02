@@ -138,6 +138,12 @@ public sealed class CreateInstanceRequest
     public string? Runtime { get; set; }
     public string? RestartPolicy { get; set; }
     public string? Pool { get; set; }
+    /// <summary>
+    /// Optional existing independent volume ID to attach to this instance (RWO exclusive).
+    /// </summary>
+    public Guid? VolumeId { get; set; }
+    public string? VolumeMountPath { get; set; }
+    public bool? VolumeReadOnly { get; set; }
     public int? ManagedVolumeSizeGb { get; set; }
     public string? ManagedVolumeMountPath { get; set; }
     public string? ManagedVolumeName { get; set; }
@@ -152,6 +158,30 @@ public sealed class CreateInstanceRequest
     public Guid? PreferredNodeId { get; set; }
 }
 
+/// <summary>
+/// Rebuilds an instance's container (system layer) while keeping its managed volume, on the same node when possible.
+/// </summary>
+public sealed class ResetInstanceRequest
+{
+    /// <summary>Optional new image; omitted keeps the current one.</summary>
+    public string? Image { get; set; }
+
+    /// <summary>Optional new CPU quantity (for example "2"); omitted keeps the current one.</summary>
+    public string? Cpu { get; set; }
+
+    /// <summary>Optional new memory quantity (for example "4Gi"); omitted keeps the current one.</summary>
+    public string? Memory { get; set; }
+
+    /// <summary>Environment variables merged over the instance's stored environment for the new container.</summary>
+    public Dictionary<string, string>? EnvOverrides { get; set; }
+}
+
+/// <summary>Operator recovery: replaces an instance's managed volume contents with a specific S3 snapshot generation.</summary>
+public sealed class RestoreVolumeRequest
+{
+    public long Generation { get; set; }
+}
+
 public sealed class StartInstanceRequest
 {
     /// <summary>
@@ -160,9 +190,39 @@ public sealed class StartInstanceRequest
     public bool AllowFallbackSnapshot { get; set; }
 
     /// <summary>
-    /// Optional environment variable overrides applied when recreating the container on a different node.
+    /// Optional environment variable overrides applied immediately (recreates container on the same node when set).
     /// </summary>
     public Dictionary<string, string>? EnvOverrides { get; set; }
+
+    /// <summary>
+    /// Optional environment variable overrides applied ONLY when a new container must be created
+    /// (for example cross-node cold wake or rehydration from S3 after local cache eviction).
+    /// Ignored on a fast hot <c>docker start</c>.
+    /// </summary>
+    public Dictionary<string, string>? ColdStartEnvOverrides { get; set; }
+}
+
+public sealed class CreateControlPlaneVolumeRequest
+{
+    public Guid? TenantId { get; set; }
+    public string VolumeName { get; set; } = string.Empty;
+    public string? ExternalRef { get; set; }
+    public string? Pool { get; set; }
+    public string? MountPath { get; set; }
+    public int SizeGb { get; set; } = 20;
+}
+
+public sealed class ResizeControlPlaneVolumeRequest
+{
+    public int SizeGb { get; set; }
+}
+
+public sealed class ArchiveControlPlaneVolumeRequest
+{
+    /// <summary>
+    /// When true, stops any running instance currently attached to this volume before archiving it to S3.
+    /// </summary>
+    public bool StopAttachedInstance { get; set; } = true;
 }
 
 public sealed class UpdateInstanceResourcesRequest

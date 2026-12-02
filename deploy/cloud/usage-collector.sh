@@ -51,13 +51,38 @@ NEW_CONTAINERS_STATE='{}'
 # the first packet of a connection, which undercounts massively).
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-/etc/opensandbox/egress}"
 
+# Snapshot XFS project quota usage once per tick (O(1) filesystem metadata lookup instead of scanning files).
+# Output map: project_id -> used_bytes (xfs_quota reports 1 KiB blocks).
+declare -A XFS_USED_BY_PRJ=()
+if command -v xfs_quota >/dev/null 2>&1 && [[ -d "${VOLUME_ROOT}" ]]; then
+  while read -r prj_id used_kb _rest; do
+    if [[ "${prj_id}" =~ ^#?[0-9]+$ && "${used_kb}" =~ ^[0-9]+$ ]]; then
+      prj_num="${prj_id#\#}"
+      XFS_USED_BY_PRJ["${prj_num}"]="$(( used_kb * 1024 ))"
+    fi
+  done < <(xfs_quota -x -c 'report -pbN' "${VOLUME_ROOT}" 2>/dev/null || true)
+fi
+
 for cid in ${CONTAINER_IDS}; do
   INSPECT="$(docker_api "/containers/${cid}/json" 2>/dev/null || true)"
   [[ -z "${INSPECT}" ]] && continue
 
   MACHINE_ID="$(echo "${INSPECT}" | jq -r '(.Config.Env // [])[] | select(startswith("OCTOPUS_MACHINE_ID=")) | sub("^OCTOPUS_MACHINE_ID=";"")' | head -n 1)"
+  STORAGE_ID="$(echo "${INSPECT}" | jq -r '.Config.Labels["opensandbox.meta.storageId"] // ((.Config.Env // [])[] | select(startswith("OCTOPUS_STORAGE_ID=")) | sub("^OCTOPUS_STORAGE_ID=";"")) // ""' | head -n 1)"
   SANDBOX_ID="$(echo "${INSPECT}" | jq -r '.Config.Labels["opensandbox.id"] // ""')"
   [[ -z "${MACHINE_ID}" && -z "${SANDBOX_ID}" ]] && continue
+
+  VOLUME_NAME="$(echo "${INSPECT}" | jq -r '.Config.Labels["opensandbox.meta.volumeName"] // ""')"
+  if [[ -z "${VOLUME_NAME}" ]]; then
+    MOUNT_SRC="$(echo "${INSPECT}" | jq -r --arg root "${VOLUME_ROOT%/}/" '(.Mounts // [])[] | select(.Type == "bind" and (.Source | startswith($root))) | .Source' | head -n 1)"
+    if [[ -n "${MOUNT_SRC}" ]]; then
+      REL_MOUNT="${MOUNT_SRC#"${VOLUME_ROOT%/}/"}"
+      VOLUME_NAME="${REL_MOUNT%%/*}"
+    fi
+  fi
+  if [[ -z "${VOLUME_NAME}" && -n "${MACHINE_ID}" ]]; then
+    VOLUME_NAME="octo-home-${MACHINE_ID}"
+  fi
 
   STATS="$(docker_api "/containers/${cid}/stats?stream=false&one-shot=true" 2>/dev/null || true)"
   [[ -z "${STATS}" ]] && continue
@@ -87,8 +112,17 @@ for cid in ${CONTAINER_IDS}; do
   RESI_DELTA="$(( RESI_TOTAL >= PREV_RESI ? RESI_TOTAL - PREV_RESI : RESI_TOTAL ))"
 
   DISK_BYTES=0
-  if [[ -n "${MACHINE_ID}" && -d "${VOLUME_ROOT}/octo-home-${MACHINE_ID}/data" ]]; then
-    DISK_BYTES="$(du -sb "${VOLUME_ROOT}/octo-home-${MACHINE_ID}/data" 2>/dev/null | awk '{print $1}' || echo 0)"
+  if [[ -n "${VOLUME_NAME}" && -d "${VOLUME_ROOT}/${VOLUME_NAME}/data" ]]; then
+    META_FILE="${VOLUME_ROOT}/${VOLUME_NAME}/.opensandbox-volume.json"
+    PRJ_ID=""
+    if [[ -f "${META_FILE}" ]]; then
+      PRJ_ID="$(jq -r '.xfsProjectId // ""' "${META_FILE}" 2>/dev/null || true)"
+    fi
+    if [[ -n "${PRJ_ID}" && -n "${XFS_USED_BY_PRJ[${PRJ_ID}]+x}" ]]; then
+      DISK_BYTES="${XFS_USED_BY_PRJ[${PRJ_ID}]}"
+    else
+      DISK_BYTES="$(du -sb "${VOLUME_ROOT}/${VOLUME_NAME}/data" 2>/dev/null | awk '{print $1}' || echo 0)"
+    fi
   fi
 
   NEW_CONTAINERS_STATE="$(echo "${NEW_CONTAINERS_STATE}" | jq \
@@ -102,6 +136,8 @@ for cid in ${CONTAINER_IDS}; do
   ITEMS_JSON="$(echo "${ITEMS_JSON}" | jq \
     --arg machineId "${MACHINE_ID}" \
     --arg sandboxId "${SANDBOX_ID}" \
+    --arg storageId "${STORAGE_ID}" \
+    --arg volumeName "${VOLUME_NAME}" \
     --arg nodeId "${NODE_ID}" \
     --argjson seq "${NEXT_SEQ}" \
     --argjson rxDelta "${RX_DELTA}" \
@@ -112,6 +148,8 @@ for cid in ${CONTAINER_IDS}; do
     '. + [{
       machineId: (if $machineId == "" then null else $machineId end),
       sandboxId: (if $sandboxId == "" then null else $sandboxId end),
+      storageId: (if $storageId == "" then null else $storageId end),
+      volumeName: (if $volumeName == "" then null else $volumeName end),
       nodeId: $nodeId,
       seq: $seq,
       rxBytesDelta: $rxDelta,

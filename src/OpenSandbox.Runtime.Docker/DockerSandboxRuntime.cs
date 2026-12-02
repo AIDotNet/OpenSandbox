@@ -178,6 +178,7 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
         var createPayload = new Dictionary<string, object?>
         {
             ["Image"] = record.Image,
+            ["Hostname"] = string.IsNullOrWhiteSpace(record.Hostname) ? null : record.Hostname,
             ["User"] = string.IsNullOrWhiteSpace(_options.Security.DefaultUser) ? null : _options.Security.DefaultUser,
             ["Env"] = env,
             ["Labels"] = labels,
@@ -415,6 +416,40 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             AppliedOnHost: true,
             InterfaceName: veth,
             Message: effectiveMbps.HasValue ? $"Applied {effectiveMbps.Value} Mbps egress limit on {veth}." : $"Removed egress limit on {veth}.");
+    }
+
+    public async Task<SandboxEgressResult?> SetEgressProxyAsync(string containerName, string? proxyUrl, CancellationToken cancellationToken)
+    {
+        var inspected = await _client.InspectContainerAsync(containerName, cancellationToken);
+        if (inspected == null)
+        {
+            return null;
+        }
+
+        if (!OperatingSystem.IsLinux())
+        {
+            return new SandboxEgressResult(proxyUrl, AppliedOnHost: false, Message: "Host egress redirection requires Linux.");
+        }
+
+        var ip = ExtractContainerIp(inspected.NetworkSettings);
+        if (string.IsNullOrWhiteSpace(ip) && inspected.State?.Running == true)
+        {
+            return new SandboxEgressResult(proxyUrl, AppliedOnHost: false, Message: "Container has no IP address; redirect skipped.");
+        }
+
+        // The host-side script manages the per-container redsocks instance and nftables redirect rules.
+        // It is installed by setup-node.sh and must be idempotent.
+        IReadOnlyList<string> args = string.IsNullOrWhiteSpace(proxyUrl)
+            ? new[] { "remove", containerName, ip ?? "" }
+            : new[] { "apply", containerName, ip ?? "", proxyUrl };
+        var (exitCode, stderr) = await RunHostCommandAsync("osb-egress", args, cancellationToken);
+        if (exitCode != 0)
+        {
+            _logger.LogWarning("osb-egress failed for container {ContainerName}: {StdErr}", containerName, stderr.Trim());
+            return new SandboxEgressResult(proxyUrl, AppliedOnHost: false, Message: $"osb-egress failed (exit {exitCode}): {stderr.Trim()}");
+        }
+
+        return new SandboxEgressResult(proxyUrl, AppliedOnHost: true, Message: string.IsNullOrWhiteSpace(proxyUrl) ? "Egress redirect removed." : "Egress redirect applied.");
     }
 
     private static async Task<string?> ResolveHostVethInterfaceAsync(int containerPid, CancellationToken cancellationToken)

@@ -60,6 +60,39 @@ public sealed record VolumeS3PullResult(
     long RestoredBytes,
     DateTimeOffset RestoredAt);
 
+public sealed record VolumeFileEntry(
+    string Name,
+    string Path,
+    bool IsDirectory,
+    long SizeBytes,
+    DateTimeOffset ModifiedAt,
+    bool IsSymlink);
+
+public sealed record VolumeFileListResult(
+    string Path,
+    IReadOnlyList<VolumeFileEntry> Entries,
+    long UsedBytes);
+
+public sealed record VolumeFileDownloadResult(
+    string Path,
+    string FileName,
+    long SizeBytes,
+    DateTimeOffset ModifiedAt,
+    Stream Content) : IDisposable
+{
+    public void Dispose() => Content.Dispose();
+}
+
+public sealed record VolumeFileWriteResult(
+    string Path,
+    long SizeBytes,
+    long UsedBytes);
+
+public sealed record VolumeFileDeleteResult(
+    string Path,
+    long FreedBytes,
+    long UsedBytes);
+
 public interface IManagedVolumeManager
 {
     Task<ManagedVolumeInfo> EnsureVolumeAsync(string volumeId, int? sizeGb, CancellationToken cancellationToken);
@@ -69,4 +102,10 @@ public interface IManagedVolumeManager
     string ResolveVolumeHostPath(string volumeId);
     Task<VolumeS3PushResult> PushToS3Async(string volumeId, VolumeS3PushRequest request, CancellationToken cancellationToken);
     Task<VolumeS3PullResult> PullFromS3Async(string volumeId, VolumeS3PullRequest request, CancellationToken cancellationToken);
+    Task<VolumeFileListResult> ListFilesAsync(string volumeId, string? path, CancellationToken cancellationToken);
+    Task<VolumeFileDownloadResult> OpenReadFileAsync(string volumeId, string path, CancellationToken cancellationToken);
+    Task<VolumeFileWriteResult> WriteFileAsync(string volumeId, string path, Stream content, long? maxVolumeBytes, long maxFileBytes, CancellationToken cancellationToken);
+    Task CreateDirectoryAsync(string volumeId, string path, CancellationToken cancellationToken);
+    Task RenameEntryAsync(string volumeId, string fromPath, string toPath, bool overwrite, CancellationToken cancellationToken);
+    Task<VolumeFileDeleteResult> DeleteEntryAsync(string volumeId, string path, CancellationToken cancellationToken);
 }

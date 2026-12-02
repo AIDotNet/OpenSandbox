@@ -780,6 +780,7 @@ public sealed class DockerSandboxRuntimeTests
             Image = "octopus-cloud-host:dev",
             Runtime = "runsc",
             RestartPolicy = "unless-stopped",
+            Hostname = "mauraahv8e",
             NetworkPolicy = new SandboxNetworkPolicy { DefaultAction = "Egress" },
             ResourceLimits = new SandboxResourceLimits
             {
@@ -801,6 +802,7 @@ public sealed class DockerSandboxRuntimeTests
             Assert.Equal(1024, hostConfig.GetProperty("PidsLimit").GetInt64());
             Assert.Equal("3G", hostConfig.GetProperty("StorageOpt").GetProperty("size").GetString());
             Assert.Equal("unless-stopped", hostConfig.GetProperty("RestartPolicy").GetProperty("Name").GetString());
+            Assert.Equal("mauraahv8e", doc.RootElement.GetProperty("Hostname").GetString());
             Assert.True(!hostConfig.TryGetProperty("PortBindings", out var pb) || pb.ValueKind == JsonValueKind.Null);
         }
 

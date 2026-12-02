@@ -14,6 +14,7 @@ public sealed class SandboxRecord
     public SandboxResourceLimits? ResourceLimits { get; set; }
     public string? Runtime { get; set; }
     public string? RestartPolicy { get; set; }
+    public string? Hostname { get; set; }
     public int? TimeoutSeconds { get; set; }
     public bool NeverExpires { get; set; }
     public DateTimeOffset CreatedAt { get; set; }

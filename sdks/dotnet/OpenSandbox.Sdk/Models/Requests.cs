@@ -21,6 +21,7 @@ public sealed class CreateSandboxRequest
     public List<SandboxVolume>? Volumes { get; set; }
     public string? Runtime { get; set; }
     public string? RestartPolicy { get; set; }
+    public string? Hostname { get; set; }
     public Dictionary<string, object?>? Extensions { get; set; }
 }
 

@@ -96,7 +96,9 @@ public sealed class WarmPoolService(
                     RequestedMemoryMiB: memoryMiB,
                     NodeSelector: selector,
                     PreferredRegion: pool.Region,
-                    Strategy: optionsAccessor.Value.SchedulingStrategy));
+                    Strategy: optionsAccessor.Value.SchedulingStrategy,
+                    CpuOvercommitRatio: optionsAccessor.Value.CpuOvercommitRatio,
+                    MemoryOvercommitRatio: optionsAccessor.Value.MemoryOvercommitRatio));
             }
             catch (Exception ex)
             {

@@ -65,6 +65,12 @@ public sealed class CreateSandboxRequest
     public List<VolumeSpec>? Volumes { get; set; }
     public string? Runtime { get; set; }
     public string? RestartPolicy { get; set; }
+
+    /// <summary>
+    /// Optional container hostname. Must be a valid DNS label (1-63 chars, letters/digits/hyphens,
+    /// not starting or ending with a hyphen). Defaults to the Docker container short id when omitted.
+    /// </summary>
+    public string? Hostname { get; set; }
     public Dictionary<string, object?>? Extensions { get; set; }
 }
 
@@ -170,4 +176,23 @@ public sealed class CreateSandboxSnapshotResponse
     public string ImageId { get; set; } = string.Empty;
     public string ImageUri { get; set; } = string.Empty;
     public DateTimeOffset CreatedAt { get; set; }
+}
+
+
+/// <summary>Request to redirect a sandbox's outbound TCP traffic through an upstream SOCKS5 proxy (null clears).</summary>
+public sealed class SetEgressProxyRequest
+{
+    public string? ProxyUrl { get; set; }
+}
+
+/// <summary>Result of an egress-proxy change.</summary>
+public sealed class SandboxEgressProxyResponse
+{
+    public string SandboxId { get; set; } = string.Empty;
+
+    public string? ProxyUrl { get; set; }
+
+    public bool AppliedOnHost { get; set; }
+
+    public string? Message { get; set; }
 }

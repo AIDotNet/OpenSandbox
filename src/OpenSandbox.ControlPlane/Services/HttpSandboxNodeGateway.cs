@@ -4,9 +4,19 @@ using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using OpenSandbox.Abstractions;
 using OpenSandbox.Contracts;
 
 namespace OpenSandbox.ControlPlane.Services;
+
+public sealed record NodeVolumeFileDownload(
+    string FileName,
+    long? SizeBytes,
+    DateTimeOffset? LastModified,
+    Stream Content) : IDisposable
+{
+    public void Dispose() => Content.Dispose();
+}
 
 public interface ISandboxNodeGateway
 {
@@ -23,6 +33,7 @@ public interface ISandboxNodeGateway
     Task<SandboxInfoResponse?> StartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> UpdateSandboxResourcesAsync(string baseUrl, string apiToken, string sandboxId, UpdateSandboxResourcesRequest request, CancellationToken cancellationToken);
     Task<ThrottleSandboxResponse?> ThrottleSandboxAsync(string baseUrl, string apiToken, string sandboxId, ThrottleSandboxRequest request, CancellationToken cancellationToken);
+    Task<SandboxEgressProxyResponse?> SetEgressProxyAsync(string baseUrl, string apiToken, string sandboxId, SetEgressProxyRequest request, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<CreateSandboxSnapshotResponse?> CreateSnapshotAsync(string baseUrl, string apiToken, string sandboxId, CreateSandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task DeleteSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
@@ -37,6 +48,12 @@ public interface ISandboxNodeGateway
     Task DeleteVolumeAsync(string baseUrl, string apiToken, string volumeId, CancellationToken cancellationToken);
     Task<PushVolumeS3Response> PushVolumeS3Async(string baseUrl, string apiToken, string volumeId, PushVolumeS3Request request, CancellationToken cancellationToken);
     Task<PullVolumeS3Response> PullVolumeS3Async(string baseUrl, string apiToken, string volumeId, PullVolumeS3Request request, CancellationToken cancellationToken);
+    Task<VolumeFileListResponse> ListVolumeFilesAsync(string baseUrl, string apiToken, string volumeId, string? path, CancellationToken cancellationToken);
+    Task<NodeVolumeFileDownload> OpenReadVolumeFileAsync(string baseUrl, string apiToken, string volumeId, string path, CancellationToken cancellationToken);
+    Task<VolumeFileWriteResponse> WriteVolumeFileAsync(string baseUrl, string apiToken, string volumeId, string path, Stream content, long? maxVolumeBytes, CancellationToken cancellationToken);
+    Task CreateVolumeDirectoryAsync(string baseUrl, string apiToken, string volumeId, VolumeCreateDirectoryRequest request, CancellationToken cancellationToken);
+    Task RenameVolumeEntryAsync(string baseUrl, string apiToken, string volumeId, VolumeRenameRequest request, CancellationToken cancellationToken);
+    Task<VolumeFileDeleteResponse> DeleteVolumeEntryAsync(string baseUrl, string apiToken, string volumeId, string path, CancellationToken cancellationToken);
 }
 
 public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory) : ISandboxNodeGateway
@@ -225,6 +242,25 @@ public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory)
         return await response.Content.ReadFromJsonAsync<ThrottleSandboxResponse>(JsonOptions, cancellationToken);
     }
 
+    public async Task<SandboxEgressProxyResponse?> SetEgressProxyAsync(
+        string baseUrl,
+        string apiToken,
+        string sandboxId,
+        SetEgressProxyRequest request,
+        CancellationToken cancellationToken)
+    {
+        using var httpRequest = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/sandboxes/{Uri.EscapeDataString(sandboxId)}/egress"), apiToken, request);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(httpRequest, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessAsync(response, "Set egress proxy", cancellationToken);
+        return await response.Content.ReadFromJsonAsync<SandboxEgressProxyResponse>(JsonOptions, cancellationToken);
+    }
+
     public Task<SandboxInfoResponse?> RestartSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken)
         => SendLifecycleActionAsync(baseUrl, apiToken, sandboxId, "restart", cancellationToken);
 
@@ -397,6 +433,183 @@ public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory)
         using var response = await client.SendAsync(httpRequest, cancellationToken);
         await EnsureSuccessAsync(response, "Pull volume snapshot from S3", cancellationToken);
         return (await response.Content.ReadFromJsonAsync<PullVolumeS3Response>(JsonOptions, cancellationToken))!;
+    }
+
+    public async Task<VolumeFileListResponse> ListVolumeFilesAsync(string baseUrl, string apiToken, string volumeId, string? path, CancellationToken cancellationToken)
+    {
+        var query = string.IsNullOrWhiteSpace(path) ? string.Empty : $"?path={Uri.EscapeDataString(path)}";
+        using var request = CreateRequest(HttpMethod.Get, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/files{query}"), apiToken);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        await EnsureFileSuccessAsync(response, "List volume files", cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<VolumeFileListResponse>(JsonOptions, cancellationToken))!;
+    }
+
+    public async Task<NodeVolumeFileDownload> OpenReadVolumeFileAsync(string baseUrl, string apiToken, string volumeId, string path, CancellationToken cancellationToken)
+    {
+        var url = Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/files/content?path={Uri.EscapeDataString(path)}");
+        var client = httpClientFactory.CreateClient(HttpClientName);
+        HttpResponseMessage? response = null;
+        try
+        {
+            using var request = CreateRequest(HttpMethod.Get, url, apiToken);
+            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            await EnsureFileSuccessAsync(response, "Download volume file", cancellationToken);
+
+            var fileName = response.Content.Headers.ContentDisposition?.FileNameStar
+                ?? response.Content.Headers.ContentDisposition?.FileName?.Trim('"')
+                ?? Path.GetFileName(path.TrimEnd('/'));
+            long? sizeBytes = response.Content.Headers.ContentLength;
+            if (!sizeBytes.HasValue
+                && response.Headers.TryGetValues("X-File-Size", out var rawSizes)
+                && long.TryParse(rawSizes.FirstOrDefault(), System.Globalization.CultureInfo.InvariantCulture, out var parsedSize))
+            {
+                sizeBytes = parsedSize;
+            }
+
+            var lastModified = response.Content.Headers.LastModified;
+            var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            return new NodeVolumeFileDownload(
+                FileName: string.IsNullOrWhiteSpace(fileName) ? "download" : fileName,
+                SizeBytes: sizeBytes,
+                LastModified: lastModified,
+                Content: new OwnedHttpResponseStream(client, response, stream));
+        }
+        catch
+        {
+            response?.Dispose();
+            client.Dispose();
+            throw;
+        }
+    }
+
+    public async Task<VolumeFileWriteResponse> WriteVolumeFileAsync(
+        string baseUrl,
+        string apiToken,
+        string volumeId,
+        string path,
+        Stream content,
+        long? maxVolumeBytes,
+        CancellationToken cancellationToken)
+    {
+        var maxParam = maxVolumeBytes.HasValue ? $"&maxVolumeBytes={maxVolumeBytes.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}" : string.Empty;
+        var url = Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/files/content?path={Uri.EscapeDataString(path)}{maxParam}");
+        using var request = CreateRequest(HttpMethod.Put, url, apiToken);
+        request.Content = new StreamContent(content);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        await EnsureFileSuccessAsync(response, "Upload volume file", cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<VolumeFileWriteResponse>(JsonOptions, cancellationToken))!;
+    }
+
+    public async Task CreateVolumeDirectoryAsync(string baseUrl, string apiToken, string volumeId, VolumeCreateDirectoryRequest requestBody, CancellationToken cancellationToken)
+    {
+        using var request = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/files/mkdir"), apiToken, requestBody);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        await EnsureFileSuccessAsync(response, "Create volume directory", cancellationToken);
+    }
+
+    public async Task RenameVolumeEntryAsync(string baseUrl, string apiToken, string volumeId, VolumeRenameRequest requestBody, CancellationToken cancellationToken)
+    {
+        using var request = CreateJsonRequest(HttpMethod.Post, Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/files/rename"), apiToken, requestBody);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        await EnsureFileSuccessAsync(response, "Rename volume entry", cancellationToken);
+    }
+
+    public async Task<VolumeFileDeleteResponse> DeleteVolumeEntryAsync(string baseUrl, string apiToken, string volumeId, string path, CancellationToken cancellationToken)
+    {
+        var url = Combine(baseUrl, $"/v1/volumes/{Uri.EscapeDataString(volumeId)}/files?path={Uri.EscapeDataString(path)}");
+        using var request = CreateRequest(HttpMethod.Delete, url, apiToken);
+        using var client = httpClientFactory.CreateClient(HttpClientName);
+        using var response = await client.SendAsync(request, cancellationToken);
+        await EnsureFileSuccessAsync(response, "Delete volume entry", cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<VolumeFileDeleteResponse>(JsonOptions, cancellationToken))!;
+    }
+
+    private static async Task EnsureFileSuccessAsync(HttpResponseMessage response, string action, CancellationToken cancellationToken)
+    {
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        var message = ExtractNodeErrorMessage(body) ?? $"{action} failed: HTTP {(int)response.StatusCode}";
+        throw response.StatusCode switch
+        {
+            HttpStatusCode.NotFound => new SandboxNotFoundException(message),
+            HttpStatusCode.BadRequest => new SandboxValidationException(message),
+            HttpStatusCode.Conflict => new SandboxConflictException(
+                message,
+                body.Contains("VolumeQuotaExceeded", StringComparison.OrdinalIgnoreCase) ? "VolumeQuotaExceeded" : "PathConflict"),
+            _ => new InvalidOperationException($"{action} failed: HTTP {(int)response.StatusCode} {body}")
+        };
+    }
+
+    private static string? ExtractNodeErrorMessage(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String)
+            {
+                return msg.GetString();
+            }
+
+            if (doc.RootElement.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String)
+            {
+                return detail.GetString();
+            }
+        }
+        catch
+        {
+        }
+
+        return body.Length > 240 ? body[..240] : body;
+    }
+
+    private sealed class OwnedHttpResponseStream(HttpClient client, HttpResponseMessage response, Stream inner) : Stream
+    {
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => inner.ReadAsync(buffer, offset, count, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+                response.Dispose();
+                client.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync();
+            response.Dispose();
+            client.Dispose();
+            await base.DisposeAsync();
+        }
     }
 
     private async Task<SandboxInfoResponse?> SendLifecycleActionAsync(string baseUrl, string apiToken, string sandboxId, string action, CancellationToken cancellationToken)

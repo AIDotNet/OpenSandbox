@@ -35,10 +35,10 @@ public static class InstanceEndpoints
             return Results.Ok(ToInstanceView(instance, ctx, preview));
         });
 
-        v1.MapDelete("/instances/{id:guid}", async (Guid id, HttpContext ctx, InstanceOrchestrationService orchestration, CancellationToken ct) =>
+        v1.MapDelete("/instances/{id:guid}", async (Guid id, bool? deleteVolume, HttpContext ctx, InstanceOrchestrationService orchestration, CancellationToken ct) =>
         {
             var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
-            await orchestration.DeleteInstanceAsync(caller, id, ct);
+            await orchestration.DeleteInstanceAsync(caller, id, deleteVolume == true, ct);
             return Results.NoContent();
         });
 
@@ -83,6 +83,27 @@ public static class InstanceEndpoints
             return Results.Ok(ToInstanceView(instance, ctx, preview));
         });
 
+        v1.MapPost("/instances/{id:guid}/reset", async (Guid id, HttpContext ctx, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            ResetInstanceRequest? resetRequest = null;
+            if (ctx.Request.ContentLength is > 0 || string.Equals(ctx.Request.Headers.TransferEncoding.ToString(), "chunked", StringComparison.OrdinalIgnoreCase))
+            {
+                resetRequest = await JsonSerializer.DeserializeAsync<ResetInstanceRequest>(ctx.Request.Body, JsonOptions, ct);
+            }
+
+            // A reset must not be torn in half by a caller that gives up waiting: run it to completion.
+            var instance = await orchestration.ResetInstanceAsync(caller, id, resetRequest, CancellationToken.None);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
+        v1.MapPost("/instances/{id:guid}/volume/restore", async (Guid id, HttpContext ctx, RestoreVolumeRequest req, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            var instance = await orchestration.RestoreVolumeFromS3Async(caller, id, req.Generation, CancellationToken.None);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
         v1.MapPatch("/instances/{id:guid}/resources", async (Guid id, HttpContext ctx, UpdateInstanceResourcesRequest req, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
         {
             var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
@@ -94,6 +115,13 @@ public static class InstanceEndpoints
         {
             var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
             var instance = await orchestration.ThrottleInstanceAsync(caller, id, req, ct);
+            return Results.Ok(ToInstanceView(instance, ctx, preview));
+        });
+
+        v1.MapPost("/instances/{id:guid}/egress-proxy", async (Guid id, HttpContext ctx, SetEgressProxyRequest req, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            var instance = await orchestration.SetEgressProxyAsync(caller, id, req.ProxyUrl, ct);
             return Results.Ok(ToInstanceView(instance, ctx, preview));
         });
 
@@ -297,10 +325,15 @@ public static class InstanceEndpoints
             i.UpdatedAt,
             Volume = i.Volume == null ? null : new
             {
+                i.Volume.Id,
                 i.Volume.VolumeName,
+                i.Volume.ExternalRef,
                 i.Volume.Pool,
-                i.Volume.MountPath,
+                MountPath = i.VolumeMountPath ?? i.Volume.MountPath,
+                ReadOnly = i.VolumeReadOnly,
                 i.Volume.SizeGb,
+                i.Volume.UsedBytes,
+                i.Volume.CurrentNodeId,
                 i.Volume.Generation,
                 i.Volume.SyncedGeneration,
                 i.Volume.LeaseNodeId,

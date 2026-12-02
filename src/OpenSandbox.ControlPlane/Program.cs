@@ -48,6 +48,7 @@ v1.MapNodeEndpoints();
 v1.MapTenantEndpoints();
 v1.MapTemplateEndpoints();
 v1.MapWarmPoolEndpoints();
+v1.MapVolumeEndpoints();
 v1.MapInstanceEndpoints();
 
 if (Directory.Exists(webDistPath))

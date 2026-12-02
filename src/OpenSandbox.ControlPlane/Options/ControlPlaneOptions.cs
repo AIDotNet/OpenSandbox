@@ -54,6 +54,18 @@ public sealed class ControlPlaneOptions
     /// </summary>
     public string SchedulingStrategy { get; set; } = "LeastAllocated";
 
+    /// <summary>
+    /// CPU overcommit multiplier applied to each node's CapacityCpuMillis during scheduling, wake, and resize.
+    /// Defaults to 8.0 (8x CPU overcommit). Values &lt;= 0 disable hard CPU capacity rejection; 1.0 enforces strict 1:1 capacity.
+    /// </summary>
+    public double CpuOvercommitRatio { get; set; } = 8.0;
+
+    /// <summary>
+    /// Memory overcommit multiplier applied to each node's CapacityMemoryMiB during scheduling, wake, and resize.
+    /// Defaults to 8.0 (8x memory overcommit). Values &lt;= 0 disable hard memory capacity rejection; 1.0 enforces strict 1:1 capacity.
+    /// </summary>
+    public double MemoryOvercommitRatio { get; set; } = 8.0;
+
     public PreviewGatewayOptions Preview { get; set; } = new();
     public OidcAuthOptions Oidc { get; set; } = new();
     public S3StorageOptions S3 { get; set; } = new();

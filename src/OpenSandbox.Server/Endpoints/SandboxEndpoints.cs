@@ -102,6 +102,7 @@ public static class SandboxEndpoints
         v1.MapPost("/sandboxes/{id}:start", StartAsync);
         v1.MapPatch("/sandboxes/{id}/resources", UpdateResourcesAsync);
         v1.MapPost("/sandboxes/{id}/throttle", ThrottleAsync);
+        v1.MapPost("/sandboxes/{id}/egress", SetEgressProxyAsync);
         v1.MapPost("/sandboxes/{id}/restart", RestartAsync);
         v1.MapPost("/sandboxes/{id}:restart", RestartAsync);
         v1.MapPost("/sandboxes/{id}/snapshot", SnapshotAsync);
@@ -155,6 +156,12 @@ public static class SandboxEndpoints
     private static async Task<IResult> ThrottleAsync(string id, ThrottleSandboxRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken)
     {
         var result = await sandboxService.ThrottleAsync(id, request.BandwidthMbps, cancellationToken);
+        return result == null ? Results.NotFound() : Results.Ok(result);
+    }
+
+    private static async Task<IResult> SetEgressProxyAsync(string id, SetEgressProxyRequest request, OpenSandboxService sandboxService, CancellationToken cancellationToken)
+    {
+        var result = await sandboxService.SetEgressProxyAsync(id, request.ProxyUrl, cancellationToken);
         return result == null ? Results.NotFound() : Results.Ok(result);
     }
 

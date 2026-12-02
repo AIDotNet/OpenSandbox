@@ -76,6 +76,8 @@ services:
       ControlPlane__ConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-opensandbox};Username=${POSTGRES_USER:-opensandbox};Password=${POSTGRES_PASSWORD:-opensandbox_dev_password}
       ControlPlane__BootstrapAdminApiKey: ${CONTROLPLANE_BOOTSTRAP_ADMIN_KEY:-osp_admin_dev_key}
       ControlPlane__SchedulingStrategy: ${CONTROLPLANE_SCHEDULING_STRATEGY:-LeastAllocated}
+      ControlPlane__CpuOvercommitRatio: ${CONTROLPLANE_CPU_OVERCOMMIT_RATIO:-8}
+      ControlPlane__MemoryOvercommitRatio: ${CONTROLPLANE_MEMORY_OVERCOMMIT_RATIO:-8}
       ControlPlane__Preview__BaseDomain: ${CONTROLPLANE_PREVIEW_BASE_DOMAIN:-sandbox.local}
       ControlPlane__Preview__Scheme: ${CONTROLPLANE_PREVIEW_SCHEME:-http}
       ControlPlane__Preview__SigningSecret: ${CONTROLPLANE_PREVIEW_SIGNING_SECRET:-dev-preview-signing-secret-change-me}

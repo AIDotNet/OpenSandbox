@@ -76,3 +76,46 @@ public sealed class PullVolumeS3Response
     public long RestoredBytes { get; set; }
     public DateTimeOffset RestoredAt { get; set; }
 }
+
+public sealed class VolumeFileEntryDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string Path { get; set; } = string.Empty;
+    public bool IsDirectory { get; set; }
+    public long SizeBytes { get; set; }
+    public DateTimeOffset ModifiedAt { get; set; }
+    public bool IsSymlink { get; set; }
+}
+
+public sealed class VolumeFileListResponse
+{
+    public string Path { get; set; } = "/";
+    public List<VolumeFileEntryDto> Entries { get; set; } = [];
+    public long UsedBytes { get; set; }
+}
+
+public sealed class VolumeFileWriteResponse
+{
+    public string Path { get; set; } = string.Empty;
+    public long SizeBytes { get; set; }
+    public long UsedBytes { get; set; }
+}
+
+public sealed class VolumeFileDeleteResponse
+{
+    public string Path { get; set; } = string.Empty;
+    public long FreedBytes { get; set; }
+    public long UsedBytes { get; set; }
+}
+
+public sealed class VolumeCreateDirectoryRequest
+{
+    public string Path { get; set; } = string.Empty;
+}
+
+public sealed class VolumeRenameRequest
+{
+    public string FromPath { get; set; } = string.Empty;
+    public string ToPath { get; set; } = string.Empty;
+    public bool Overwrite { get; set; }
+}

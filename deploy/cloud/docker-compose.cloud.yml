@@ -125,6 +125,8 @@ services:
       ControlPlane__ConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-opensandbox};Username=${POSTGRES_USER:-opensandbox};Password=${POSTGRES_PASSWORD:-change_me_postgres_password}
       ControlPlane__BootstrapAdminApiKey: ${CONTROLPLANE_BOOTSTRAP_ADMIN_KEY:-osp_admin_change_me_key}
       ControlPlane__SchedulingStrategy: ${CONTROLPLANE_SCHEDULING_STRATEGY:-LeastAllocated}
+      ControlPlane__CpuOvercommitRatio: ${CONTROLPLANE_CPU_OVERCOMMIT_RATIO:-8}
+      ControlPlane__MemoryOvercommitRatio: ${CONTROLPLANE_MEMORY_OVERCOMMIT_RATIO:-8}
       ControlPlane__IdleAutoStopInsteadOfPause: "true"
       ControlPlane__S3__Enabled: "true"
       ControlPlane__S3__Endpoint: http://s3:9000

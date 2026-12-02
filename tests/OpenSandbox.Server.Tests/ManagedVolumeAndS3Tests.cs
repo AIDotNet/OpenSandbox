@@ -263,6 +263,55 @@ public sealed class ManagedVolumeAndS3Tests
             });
             Assert.Equal(HttpStatusCode.OK, pullResp.StatusCode);
             Assert.Equal("from-http", await File.ReadAllTextAsync(Path.Combine(volumeManager.ResolveVolumeHostPath("vol-http-1"), "note.txt")));
+
+            // Volume file CRUD + quota + traversal protection over HTTP endpoints.
+            var mkdirResp = await client.PostAsJsonAsync("/v1/volumes/vol-http-1/files/mkdir", new VolumeCreateDirectoryRequest { Path = "/docs/sub" });
+            Assert.Equal(HttpStatusCode.NoContent, mkdirResp.StatusCode);
+
+            using (var uploadReq = new HttpRequestMessage(HttpMethod.Put, "/v1/volumes/vol-http-1/files/content?path=%2Fdocs%2Fsub%2Fhello.txt&maxVolumeBytes=1024"))
+            {
+                uploadReq.Content = new ByteArrayContent("hello storage!"u8.ToArray());
+                var uploadResp = await client.SendAsync(uploadReq);
+                Assert.Equal(HttpStatusCode.OK, uploadResp.StatusCode);
+                var uploaded = await uploadResp.Content.ReadFromJsonAsync<VolumeFileWriteResponse>();
+                Assert.NotNull(uploaded);
+                Assert.Equal("/docs/sub/hello.txt", uploaded!.Path);
+                Assert.Equal(14, uploaded.SizeBytes);
+            }
+
+            // Exceeding maxVolumeBytes must fail with 409 Conflict.
+            using (var overQuotaReq = new HttpRequestMessage(HttpMethod.Put, "/v1/volumes/vol-http-1/files/content?path=%2Fdocs%2Fbig.bin&maxVolumeBytes=16"))
+            {
+                overQuotaReq.Content = new ByteArrayContent(new byte[32]);
+                var overResp = await client.SendAsync(overQuotaReq);
+                Assert.Equal(HttpStatusCode.Conflict, overResp.StatusCode);
+            }
+
+            // Path traversal must fail with 400 BadRequest.
+            var traversalResp = await client.GetAsync("/v1/volumes/vol-http-1/files?path=..%2F..%2Fetc");
+            Assert.Equal(HttpStatusCode.BadRequest, traversalResp.StatusCode);
+
+            var listResp = await client.GetFromJsonAsync<VolumeFileListResponse>("/v1/volumes/vol-http-1/files?path=%2Fdocs%2Fsub");
+            Assert.NotNull(listResp);
+            var item = Assert.Single(listResp!.Entries);
+            Assert.Equal("hello.txt", item.Name);
+            Assert.Equal(14, item.SizeBytes);
+
+            var downloadedText = await client.GetStringAsync("/v1/volumes/vol-http-1/files/content?path=%2Fdocs%2Fsub%2Fhello.txt");
+            Assert.Equal("hello storage!", downloadedText);
+
+            var renameResp = await client.PostAsJsonAsync("/v1/volumes/vol-http-1/files/rename", new VolumeRenameRequest
+            {
+                FromPath = "/docs/sub/hello.txt",
+                ToPath = "/docs/sub/renamed.txt"
+            });
+            Assert.Equal(HttpStatusCode.NoContent, renameResp.StatusCode);
+
+            var deleteFileResp = await client.DeleteAsync("/v1/volumes/vol-http-1/files?path=%2Fdocs%2Fsub%2Frenamed.txt");
+            Assert.Equal(HttpStatusCode.OK, deleteFileResp.StatusCode);
+            var deleted = await deleteFileResp.Content.ReadFromJsonAsync<VolumeFileDeleteResponse>();
+            Assert.NotNull(deleted);
+            Assert.Equal(14, deleted!.FreedBytes);
         }
         finally
         {

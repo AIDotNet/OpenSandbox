@@ -107,12 +107,34 @@ public sealed class OpenSandboxService(
         }
     }
 
+    private static string? ValidateHostname(string? hostname)
+    {
+        if (string.IsNullOrWhiteSpace(hostname))
+        {
+            return null;
+        }
+
+        var trimmed = hostname.Trim();
+        // RFC 1123 DNS label: Docker writes it into /etc/hostname, and a malformed value breaks container startup.
+        if (trimmed.Length > 63
+            || !trimmed.All(static c => char.IsAsciiLetterOrDigit(c) || c == '-')
+            || trimmed[0] == '-'
+            || trimmed[^1] == '-')
+        {
+            throw new SandboxValidationException("hostname must be a valid DNS label (1-63 chars, letters/digits/hyphens, not starting or ending with a hyphen).");
+        }
+
+        return trimmed;
+    }
+
     public async Task<CreateSandboxResponse> CreateAsync(CreateSandboxRequest request, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Image?.Uri))
         {
             throw new SandboxValidationException("image.uri is required.");
         }
+
+        var hostname = ValidateHostname(request.Hostname);
 
         var neverExpires = request.NeverExpires;
         int? timeoutSeconds = neverExpires ? null : request.Timeout > 0 ? request.Timeout : 600;
@@ -149,6 +171,7 @@ public sealed class OpenSandboxService(
                 },
             Runtime = string.IsNullOrWhiteSpace(request.Runtime) ? null : request.Runtime.Trim(),
             RestartPolicy = string.IsNullOrWhiteSpace(request.RestartPolicy) ? null : request.RestartPolicy.Trim(),
+            Hostname = hostname,
             TimeoutSeconds = timeoutSeconds,
             NeverExpires = neverExpires,
             CreatedAt = createdAt,
@@ -834,6 +857,29 @@ public sealed class OpenSandboxService(
             BandwidthMbps = result.BandwidthMbps,
             AppliedOnHost = result.AppliedOnHost,
             InterfaceName = result.InterfaceName,
+            Message = result.Message
+        };
+    }
+
+    public async Task<SandboxEgressProxyResponse?> SetEgressProxyAsync(string id, string? proxyUrl, CancellationToken cancellationToken)
+    {
+        var record = await GetActiveRecordAsync(id, cancellationToken);
+        if (record == null)
+        {
+            return null;
+        }
+
+        var result = await runtime.SetEgressProxyAsync(record.ContainerName, proxyUrl, cancellationToken);
+        if (result == null)
+        {
+            return null;
+        }
+
+        return new SandboxEgressProxyResponse
+        {
+            SandboxId = record.Id,
+            ProxyUrl = string.IsNullOrWhiteSpace(proxyUrl) ? null : proxyUrl,
+            AppliedOnHost = result.AppliedOnHost,
             Message = result.Message
         };
     }

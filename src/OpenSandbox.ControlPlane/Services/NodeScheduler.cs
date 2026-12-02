@@ -10,11 +10,47 @@ public sealed record SchedulingRequest(
     IReadOnlyDictionary<string, string>? NodeSelector = null,
     string? PreferredRegion = null,
     Guid? PreferredNodeId = null,
-    string Strategy = "LeastAllocated");
+    string Strategy = "LeastAllocated",
+    double CpuOvercommitRatio = 8.0,
+    double MemoryOvercommitRatio = 8.0);
 
 public sealed class NodeScheduler
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public static bool HasCapacity(
+        SandboxNode node,
+        int requestedCpuMillis,
+        long requestedMemoryMiB,
+        bool checkSandboxSlot,
+        double cpuOvercommitRatio,
+        double memoryOvercommitRatio)
+    {
+        if (checkSandboxSlot && node.MaxSandboxes > 0 && node.ActiveSandboxes >= node.MaxSandboxes)
+        {
+            return false;
+        }
+
+        if (cpuOvercommitRatio > 0)
+        {
+            var effectiveCpu = node.CapacityCpuMillis * cpuOvercommitRatio;
+            if (node.AllocatedCpuMillis + requestedCpuMillis > effectiveCpu)
+            {
+                return false;
+            }
+        }
+
+        if (memoryOvercommitRatio > 0)
+        {
+            var effectiveMem = node.CapacityMemoryMiB * memoryOvercommitRatio;
+            if (node.AllocatedMemoryMiB + requestedMemoryMiB > effectiveMem)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public SandboxNode SelectNode(IReadOnlyCollection<SandboxNode> candidates, SchedulingRequest request)
     {
@@ -54,11 +90,13 @@ public sealed class NodeScheduler
                 continue;
             }
 
-            var remainingCpu = node.CapacityCpuMillis - node.AllocatedCpuMillis;
-            var remainingMem = node.CapacityMemoryMiB - node.AllocatedMemoryMiB;
-            if (node.ActiveSandboxes >= node.MaxSandboxes
-                || remainingCpu < request.RequestedCpuMillis
-                || remainingMem < request.RequestedMemoryMiB)
+            if (!HasCapacity(
+                    node,
+                    request.RequestedCpuMillis,
+                    request.RequestedMemoryMiB,
+                    checkSandboxSlot: true,
+                    request.CpuOvercommitRatio,
+                    request.MemoryOvercommitRatio))
             {
                 filteredOutByCapacity++;
                 continue;
@@ -111,7 +149,7 @@ public sealed class NodeScheduler
             ? (double)(node.ActiveSandboxes + 1) / node.MaxSandboxes
             : 1d;
 
-        var utilization = Math.Clamp((cpuRatio + memRatio + slotRatio) / 3d, 0d, 1d);
+        var utilization = Math.Max(0d, (cpuRatio + memRatio + slotRatio) / 3d);
         score += binPacking ? utilization * 100d : (1d - utilization) * 100d;
 
         return score;

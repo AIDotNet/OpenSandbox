@@ -24,6 +24,10 @@ public interface ISandboxRuntime
             AppliedOnHost: false,
             InterfaceName: null,
             Message: "Throttling not implemented by this runtime."));
+
+    /// <summary>Redirects outbound TCP of a container through an upstream SOCKS5 proxy on the host (null clears the redirect).</summary>
+    Task<SandboxEgressResult?> SetEgressProxyAsync(string containerName, string? proxyUrl, CancellationToken cancellationToken)
+        => Task.FromResult<SandboxEgressResult?>(new SandboxEgressResult(proxyUrl, AppliedOnHost: false, Message: "Egress redirection not implemented by this runtime."));
     Task RestartAsync(string containerName, CancellationToken cancellationToken);
     Task<SandboxSnapshotResult?> SnapshotAsync(string containerName, SandboxSnapshotRequest request, CancellationToken cancellationToken);
     Task<SandboxRuntimeState?> InspectAsync(string containerName, CancellationToken cancellationToken);
@@ -48,3 +52,10 @@ public interface ISandboxRuntime
     Task<IReadOnlyList<SandboxManagedContainer>> ListManagedContainersAsync(CancellationToken cancellationToken);
     IAsyncEnumerable<SandboxRuntimeEvent> WatchEventsAsync(CancellationToken cancellationToken);
 }
+
+
+/// <summary>Result of applying or clearing a host-level egress proxy redirect for a container.</summary>
+public sealed record SandboxEgressResult(
+    string? ProxyUrl,
+    bool AppliedOnHost,
+    string? Message);
