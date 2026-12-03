@@ -48,6 +48,13 @@ table inet opensandbox_cloud {
         flags interval
     }
 
+    # Public IPv4 addresses of OpenSandbox cluster hosts (ControlPlane, data-plane nodes, S3)
+    # that sandboxes must never probe even via public routing.
+    set blocked_cluster_v4 {
+        type ipv4_addr
+        flags interval
+    }
+
     chain input {
         type filter hook input priority -10; policy accept;
 
@@ -73,8 +80,9 @@ table inet opensandbox_cloud {
         # Allow explicitly allowlisted internal relay/server endpoints before blocking private CIDRs
         iifname "br-osb-cloud" ip daddr @allowed_internal_v4 accept
 
-        # Drop RFC1918, CGNAT, loopback, link-local, and cloud metadata destinations
+        # Drop RFC1918, CGNAT, loopback, link-local, cloud metadata, and cluster infrastructure IPs
         iifname "br-osb-cloud" ip daddr @blocked_v4 reject with icmp type admin-prohibited
+        iifname "br-osb-cloud" ip daddr @blocked_cluster_v4 reject with icmp type admin-prohibited
         iifname "br-osb-cloud" ip6 daddr @blocked_v6 reject with icmpv6 type admin-prohibited
 
         # Block outbound SMTP spam ports

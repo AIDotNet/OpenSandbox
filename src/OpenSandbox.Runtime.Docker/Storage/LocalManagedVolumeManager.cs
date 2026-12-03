@@ -1,8 +1,10 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Formats.Tar;
 using System.Globalization;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -12,6 +14,7 @@ using Microsoft.Extensions.Options;
 using OpenSandbox.Abstractions;
 using OpenSandbox.Abstractions.Services;
 using OpenSandbox.Runtime.Docker.Options;
+using ZstdSharp;
 
 namespace OpenSandbox.Runtime.Docker.Storage;
 
@@ -25,8 +28,13 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
     private const string MetadataFileName = ".opensandbox-volume.json";
     private const string GenerationFileName = ".generation";
     private static readonly byte[] EncryptedMagic = "OSB1"u8.ToArray();
+    private static readonly byte[] EncryptedChunkedMagic = "OSB2"u8.ToArray();
+    private static readonly byte[] ZstdMagic = [0x28, 0xB5, 0x2F, 0xFD];
     private const int AesGcmNonceSize = 12;
     private const int AesGcmTagSize = 16;
+    private const int ChunkedBaseNonceSize = 8;
+    private const int DefaultEncryptionChunkSize = 4 * 1024 * 1024;
+    private const int MaxEncryptionChunkSize = 64 * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -225,20 +233,86 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                     "VolumeGenerationMismatch");
             }
 
-            var (archiveBytes, fileCount) = await PackDirectoryToTarGzAsync(dataDir, cancellationToken);
-            var plaintextSha256 = Convert.ToHexString(SHA256.HashData(archiveBytes)).ToLowerInvariant();
-
             var encrypted = encryptionKey != null;
-            var payload = encrypted
-                ? EncryptAesGcm(archiveBytes, encryptionKey!, BuildAad(normalized, request.NextGeneration))
-                : archiveBytes;
-
+            var useZstd = !string.Equals(_options.SnapshotCompression, "gzip", StringComparison.OrdinalIgnoreCase);
             var prefix = NormalizePrefix(request.S3.Prefix);
-            var ext = encrypted ? "tar.gz.enc" : "tar.gz";
+            var ext = (useZstd, encrypted) switch
+            {
+                (true, true) => "tar.zst.enc",
+                (true, false) => "tar.zst",
+                (false, true) => "tar.gz.enc",
+                (false, false) => "tar.gz"
+            };
             var snapshotKey = $"{prefix}{normalized}/generations/{request.NextGeneration:D10}.{ext}";
             var manifestKey = $"{prefix}{normalized}/manifest.json";
 
-            await _s3Client.PutObjectAsync(request.S3, snapshotKey, payload, "application/octet-stream", cancellationToken);
+            long archiveLength = 0;
+            int fileCount = 0;
+            string plaintextSha256 = string.Empty;
+
+            // Single-pass zero-temp-file streaming pipeline:
+            // TarWriter -> ParallelZstd (or GZip) -> HashingWriteStream -> AesGcmV2EncryptStream -> S3 (parallel multipart)
+            await _s3Client.PutObjectFromStreamAsync(
+                request.S3,
+                snapshotKey,
+                "application/octet-stream",
+                async (s3Sink, ct) =>
+                {
+                    AesGcmV2EncryptStream? encryptStream = null;
+                    try
+                    {
+                        Stream archiveSink = s3Sink;
+                        if (encrypted)
+                        {
+                            encryptStream = new AesGcmV2EncryptStream(
+                                s3Sink,
+                                encryptionKey!,
+                                BuildAad(normalized, request.NextGeneration),
+                                DefaultEncryptionChunkSize,
+                                leaveOpen: true);
+                            archiveSink = encryptStream;
+                        }
+
+                        await using (var hashingStream = new HashingWriteStream(archiveSink, leaveOpen: true))
+                        {
+                            if (useZstd)
+                            {
+                                await using var zstdStream = new ParallelZstdWriteStream(
+                                    hashingStream,
+                                    compressionLevel: _options.SnapshotCompressionLevel,
+                                    maxParallelism: _options.SnapshotCompressionParallelism,
+                                    leaveOpen: true,
+                                    cancellationToken: ct);
+                                fileCount = await PackDirectoryToTarStreamAsync(dataDir, zstdStream, ct);
+                                await zstdStream.CompleteAsync(ct);
+                            }
+                            else
+                            {
+                                await using (var gzipStream = new GZipStream(hashingStream, CompressionLevel.Fastest, leaveOpen: true))
+                                {
+                                    fileCount = await PackDirectoryToTarStreamAsync(dataDir, gzipStream, ct);
+                                }
+                            }
+
+                            archiveLength = hashingStream.BytesWritten;
+                            plaintextSha256 = hashingStream.CompleteHashHex();
+                        }
+
+                        if (encryptStream != null)
+                        {
+                            await encryptStream.CompleteAsync(ct);
+                        }
+                    }
+                    finally
+                    {
+                        if (encryptStream != null)
+                        {
+                            await encryptStream.DisposeAsync();
+                        }
+                    }
+                },
+                cancellationToken,
+                maxConcurrentParts: _options.S3MaxUploadConcurrency);
 
             var syncedAt = DateTimeOffset.UtcNow;
             var manifest = new VolumeS3Manifest
@@ -248,7 +322,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                 SnapshotKey = snapshotKey,
                 Sha256 = plaintextSha256,
                 FileCount = fileCount,
-                ArchiveBytes = archiveBytes.LongLength,
+                ArchiveBytes = archiveLength,
                 Encrypted = encrypted,
                 UpdatedAt = syncedAt
             };
@@ -273,7 +347,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                 snapshotKey,
                 plaintextSha256,
                 fileCount,
-                archiveBytes.LongLength,
+                archiveLength,
                 encrypted,
                 syncedAt);
         }
@@ -311,7 +385,12 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
             var expectedSha256 = request.ExpectedSha256?.Trim().ToLowerInvariant();
             var targetGeneration = request.ExpectedGeneration;
 
-            if (string.IsNullOrWhiteSpace(snapshotKey))
+            S3SigV4Client.S3ObjectDownload? s3Object = null;
+            if (!string.IsNullOrWhiteSpace(snapshotKey))
+            {
+                s3Object = await _s3Client.OpenObjectStreamAsync(request.S3, snapshotKey, cancellationToken);
+            }
+            else
             {
                 var manifestKey = $"{prefix}{normalized}/manifest.json";
                 var manifestRaw = await _s3Client.GetObjectAsync(request.S3, manifestKey, cancellationToken);
@@ -322,97 +401,179 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                     {
                         snapshotKey = manifest.SnapshotKey;
                         expectedSha256 ??= manifest.Sha256?.ToLowerInvariant();
+                        s3Object = await _s3Client.OpenObjectStreamAsync(request.S3, snapshotKey, cancellationToken);
                     }
                 }
 
-                snapshotKey ??= $"{prefix}{normalized}/generations/{targetGeneration:D10}.{(encryptionKey != null ? "tar.gz.enc" : "tar.gz")}";
-            }
-
-            var downloaded = await _s3Client.GetObjectAsync(request.S3, snapshotKey, cancellationToken)
-                ?? throw new SandboxNotFoundException($"S3 snapshot '{snapshotKey}' for volume '{normalized}' was not found.");
-
-            byte[] archiveBytes;
-            if (HasEncryptedHeader(downloaded))
-            {
-                if (encryptionKey == null)
+                if (s3Object == null && string.IsNullOrWhiteSpace(snapshotKey))
                 {
-                    throw new SandboxValidationException(
-                        $"S3 snapshot '{snapshotKey}' is encrypted and requires encryptionKeyBase64.");
+                    var suffix = encryptionKey != null ? ".enc" : string.Empty;
+                    var candidates = new[]
+                    {
+                        $"{prefix}{normalized}/generations/{targetGeneration:D10}.tar.zst{suffix}",
+                        $"{prefix}{normalized}/generations/{targetGeneration:D10}.tar.gz{suffix}"
+                    };
+                    foreach (var candidate in candidates)
+                    {
+                        s3Object = await _s3Client.OpenObjectStreamAsync(request.S3, candidate, cancellationToken);
+                        if (s3Object != null)
+                        {
+                            snapshotKey = candidate;
+                            break;
+                        }
+                    }
+
+                    snapshotKey ??= candidates[0];
                 }
-
-                archiveBytes = DecryptAesGcm(downloaded, encryptionKey, BuildAad(normalized, targetGeneration));
             }
-            else
+
+            if (s3Object == null)
             {
-                archiveBytes = downloaded;
+                throw new SandboxNotFoundException($"S3 snapshot '{snapshotKey}' for volume '{normalized}' was not found.");
             }
 
-            var actualSha256 = Convert.ToHexString(SHA256.HashData(archiveBytes)).ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(expectedSha256)
-                && !string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new SandboxConflictException(
-                    $"S3 snapshot '{snapshotKey}' checksum mismatch (expected {expectedSha256}, actual {actualSha256}).",
-                    "SnapshotChecksumMismatch");
-            }
-
-            var tempDir = Path.Combine(containerDir, $"{DataDirectoryName}.tmp-{Guid.NewGuid():N}");
-            var backupDir = Path.Combine(containerDir, $"{DataDirectoryName}.bak-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-
+            string actualSha256;
             int fileCount;
             long restoredBytes;
-            try
-            {
-                (fileCount, restoredBytes) = await ExtractTarGzToDirectoryAsync(archiveBytes, tempDir, cancellationToken);
 
-                var hadExisting = Directory.Exists(dataDir);
-                if (hadExisting)
+            // Single-pass zero-temp-file streaming restore:
+            // S3 HTTP Stream -> AesGcmV2DecryptStream (or OSB1/plain) -> HashingReadStream -> Zstd/GZip -> TarReader -> tempDir
+            // Atomic swap to dataDir only happens AFTER decryption, EOF truncation check, and SHA-256 verification all pass.
+            await using (s3Object)
+            {
+                var headerBuf = new byte[4];
+                var headerRead = await AesGcmV2DecryptStream.ReadAtMostAsync(s3Object.ContentStream, headerBuf, cancellationToken);
+                var header = headerRead == 4 ? headerBuf : headerBuf[..headerRead];
+
+                await using var prefixedS3 = new PrefixedReadStream(header, s3Object.ContentStream, leaveOpen: true);
+
+                Stream plaintextStream;
+                var ownsPlaintextStream = false;
+                if (HasChunkedEncryptedHeader(header))
                 {
-                    Directory.Move(dataDir, backupDir);
+                    if (encryptionKey == null)
+                    {
+                        throw new SandboxValidationException(
+                            $"S3 snapshot '{snapshotKey}' is encrypted and requires encryptionKeyBase64.");
+                    }
+
+                    plaintextStream = new AesGcmV2DecryptStream(
+                        prefixedS3,
+                        encryptionKey,
+                        BuildAad(normalized, targetGeneration),
+                        leaveOpen: true);
+                    ownsPlaintextStream = true;
                 }
+                else if (HasEncryptedHeader(header))
+                {
+                    if (encryptionKey == null)
+                    {
+                        throw new SandboxValidationException(
+                            $"S3 snapshot '{snapshotKey}' is encrypted and requires encryptionKeyBase64.");
+                    }
+
+                    using var ms = new MemoryStream();
+                    await prefixedS3.CopyToAsync(ms, 256 * 1024, cancellationToken);
+                    var decrypted = DecryptAesGcm(ms.ToArray(), encryptionKey, BuildAad(normalized, targetGeneration));
+                    plaintextStream = new MemoryStream(decrypted, writable: false);
+                    ownsPlaintextStream = true;
+                }
+                else
+                {
+                    plaintextStream = prefixedS3;
+                }
+
+                var tempDir = Path.Combine(containerDir, $"{DataDirectoryName}.tmp-{Guid.NewGuid():N}");
+                var backupDir = Path.Combine(containerDir, $"{DataDirectoryName}.bak-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tempDir);
 
                 try
                 {
-                    Directory.Move(tempDir, dataDir);
-                    EnsureContainerWritableMode(dataDir);
+                    try
+                    {
+                        await using var hashingStream = new HashingReadStream(plaintextStream, leaveOpen: true);
+
+                        var archiveMagicBuf = new byte[4];
+                        var archiveMagicRead = await AesGcmV2DecryptStream.ReadAtMostAsync(hashingStream, archiveMagicBuf, cancellationToken);
+                        var archiveMagic = archiveMagicRead == 4 ? archiveMagicBuf : archiveMagicBuf[..archiveMagicRead];
+
+                        await using var prefixedArchive = new PrefixedReadStream(archiveMagic, hashingStream, leaveOpen: true);
+                        await using Stream decompressStream = HasZstdHeader(archiveMagic)
+                            ? new DecompressionStream(prefixedArchive, leaveOpen: true)
+                            : new GZipStream(prefixedArchive, CompressionMode.Decompress, leaveOpen: true);
+
+                        (fileCount, restoredBytes) = await ExtractTarStreamToDirectoryAsync(decompressStream, tempDir, cancellationToken);
+
+                        // Drain remaining trailer bytes so AesGcmV2DecryptStream verifies isFinal and HashingReadStream hashes 100% of the archive.
+                        await DrainStreamToEndAsync(decompressStream, cancellationToken);
+                        await hashingStream.DrainToEndAsync(cancellationToken);
+
+                        actualSha256 = hashingStream.CompleteHashHex();
+                    }
+                    finally
+                    {
+                        if (ownsPlaintextStream)
+                        {
+                            await plaintextStream.DisposeAsync();
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(expectedSha256)
+                        && !string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new SandboxConflictException(
+                            $"S3 snapshot '{snapshotKey}' checksum mismatch (expected {expectedSha256}, actual {actualSha256}).",
+                            "SnapshotChecksumMismatch");
+                    }
+
+                    var hadExisting = Directory.Exists(dataDir);
+                    if (hadExisting)
+                    {
+                        Directory.Move(dataDir, backupDir);
+                    }
+
+                    try
+                    {
+                        Directory.Move(tempDir, dataDir);
+                        EnsureContainerWritableMode(dataDir);
+                    }
+                    catch
+                    {
+                        if (hadExisting && Directory.Exists(backupDir) && !Directory.Exists(dataDir))
+                        {
+                            Directory.Move(backupDir, dataDir);
+                        }
+
+                        throw;
+                    }
+
+                    if (Directory.Exists(backupDir))
+                    {
+                        try
+                        {
+                            Directory.Delete(backupDir, recursive: true);
+                        }
+                        catch (Exception cleanupEx)
+                        {
+                            _logger.LogWarning(cleanupEx, "Failed to clean up backup directory '{BackupDir}' after restoring volume '{VolumeId}'.", backupDir, normalized);
+                        }
+                    }
                 }
                 catch
                 {
-                    if (hadExisting && Directory.Exists(backupDir) && !Directory.Exists(dataDir))
+                    if (Directory.Exists(tempDir))
                     {
-                        Directory.Move(backupDir, dataDir);
+                        try
+                        {
+                            Directory.Delete(tempDir, recursive: true);
+                        }
+                        catch
+                        {
+                        }
                     }
 
                     throw;
                 }
-
-                if (Directory.Exists(backupDir))
-                {
-                    try
-                    {
-                        Directory.Delete(backupDir, recursive: true);
-                    }
-                    catch (Exception cleanupEx)
-                    {
-                        _logger.LogWarning(cleanupEx, "Failed to clean up backup directory '{BackupDir}' after restoring volume '{VolumeId}'.", backupDir, normalized);
-                    }
-                }
-            }
-            catch
-            {
-                if (Directory.Exists(tempDir))
-                {
-                    try
-                    {
-                        Directory.Delete(tempDir, recursive: true);
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                throw;
             }
 
             var restoredAt = DateTimeOffset.UtcNow;
@@ -438,7 +599,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
             return new VolumeS3PullResult(
                 normalized,
                 targetGeneration,
-                snapshotKey,
+                snapshotKey!,
                 actualSha256,
                 fileCount,
                 restoredBytes,
@@ -570,70 +731,66 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
         }
     }
 
-    private static async Task<(byte[] ArchiveBytes, int FileCount)> PackDirectoryToTarGzAsync(
+    private static async Task<int> PackDirectoryToTarStreamAsync(
         string sourceDir,
+        Stream destination,
         CancellationToken cancellationToken)
     {
-        using var output = new MemoryStream();
         var fileCount = 0;
 
-        await using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
-        await using (var tar = new TarWriter(gzip, TarEntryFormat.Pax, leaveOpen: true))
+        await using var tar = new TarWriter(destination, TarEntryFormat.Pax, leaveOpen: true);
+        var rootFull = EnsureTrailingSeparator(Path.GetFullPath(sourceDir));
+        var stack = new Stack<string>();
+        stack.Push(sourceDir);
+
+        while (stack.Count > 0)
         {
-            var rootFull = EnsureTrailingSeparator(Path.GetFullPath(sourceDir));
-            var stack = new Stack<string>();
-            stack.Push(sourceDir);
+            cancellationToken.ThrowIfCancellationRequested();
+            var dir = stack.Pop();
 
-            while (stack.Count > 0)
+            foreach (var entryPath in Directory.EnumerateFileSystemEntries(dir).OrderBy(static p => p, StringComparer.Ordinal))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var dir = stack.Pop();
-
-                foreach (var entryPath in Directory.EnumerateFileSystemEntries(dir).OrderBy(static p => p, StringComparer.Ordinal))
+                var fullEntry = Path.GetFullPath(entryPath);
+                var relative = Path.GetRelativePath(rootFull, fullEntry).Replace('\\', '/');
+                if (string.IsNullOrWhiteSpace(relative) || relative == ".")
                 {
-                    var fullEntry = Path.GetFullPath(entryPath);
-                    var relative = Path.GetRelativePath(rootFull, fullEntry).Replace('\\', '/');
-                    if (string.IsNullOrWhiteSpace(relative) || relative == ".")
-                    {
-                        continue;
-                    }
-
-                    var attr = File.GetAttributes(fullEntry);
-                    if ((attr & FileAttributes.ReparsePoint) != 0)
-                    {
-                        var info = (FileSystemInfo)(Directory.Exists(fullEntry) ? new DirectoryInfo(fullEntry) : new FileInfo(fullEntry));
-                        if (!string.IsNullOrWhiteSpace(info.LinkTarget))
-                        {
-                            var symlink = new PaxTarEntry(TarEntryType.SymbolicLink, relative)
-                            {
-                                LinkName = info.LinkTarget
-                            };
-                            await tar.WriteEntryAsync(symlink, cancellationToken);
-                            fileCount++;
-                        }
-
-                        continue;
-                    }
-
-                    if ((attr & FileAttributes.Directory) != 0)
-                    {
-                        var dirEntry = new PaxTarEntry(TarEntryType.Directory, relative.EndsWith('/') ? relative : relative + "/");
-                        await tar.WriteEntryAsync(dirEntry, cancellationToken);
-                        stack.Push(fullEntry);
-                        continue;
-                    }
-
-                    await tar.WriteEntryAsync(fullEntry, relative, cancellationToken);
-                    fileCount++;
+                    continue;
                 }
+
+                var attr = File.GetAttributes(fullEntry);
+                if ((attr & FileAttributes.ReparsePoint) != 0)
+                {
+                    var info = (FileSystemInfo)(Directory.Exists(fullEntry) ? new DirectoryInfo(fullEntry) : new FileInfo(fullEntry));
+                    if (!string.IsNullOrWhiteSpace(info.LinkTarget))
+                    {
+                        var symlink = new PaxTarEntry(TarEntryType.SymbolicLink, relative)
+                        {
+                            LinkName = info.LinkTarget
+                        };
+                        await tar.WriteEntryAsync(symlink, cancellationToken);
+                        fileCount++;
+                    }
+
+                    continue;
+                }
+
+                if ((attr & FileAttributes.Directory) != 0)
+                {
+                    await tar.WriteEntryAsync(fullEntry, relative.EndsWith('/') ? relative : relative + "/", cancellationToken);
+                    stack.Push(fullEntry);
+                    continue;
+                }
+
+                await tar.WriteEntryAsync(fullEntry, relative, cancellationToken);
+                fileCount++;
             }
         }
 
-        return (output.ToArray(), fileCount);
+        return fileCount;
     }
 
-    private static async Task<(int FileCount, long RestoredBytes)> ExtractTarGzToDirectoryAsync(
-        byte[] archiveBytes,
+    private static async Task<(int FileCount, long RestoredBytes)> ExtractTarStreamToDirectoryAsync(
+        Stream tarStream,
         string destinationDir,
         CancellationToken cancellationToken)
     {
@@ -642,9 +799,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
         var fileCount = 0;
         long restoredBytes = 0;
 
-        using var input = new MemoryStream(archiveBytes, writable: false);
-        await using var gzip = new GZipStream(input, CompressionMode.Decompress);
-        await using var tar = new TarReader(gzip);
+        await using var tar = new TarReader(tarStream, leaveOpen: true);
 
         while (await tar.GetNextEntryAsync(copyData: false, cancellationToken) is { } entry)
         {
@@ -664,6 +819,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
             {
                 case TarEntryType.Directory:
                     Directory.CreateDirectory(targetPath);
+                    TryRestoreUnixOwnership(targetPath, entry.Uid, entry.Gid);
                     break;
                 case TarEntryType.SymbolicLink:
                     if (!string.IsNullOrWhiteSpace(entry.LinkName))
@@ -675,6 +831,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                         }
 
                         File.CreateSymbolicLink(targetPath, entry.LinkName);
+                        TryRestoreUnixOwnership(targetPath, entry.Uid, entry.Gid);
                         fileCount++;
                     }
                     break;
@@ -687,6 +844,7 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
                         }
 
                         await entry.ExtractToFileAsync(targetPath, overwrite: true, cancellationToken);
+                        TryRestoreUnixOwnership(targetPath, entry.Uid, entry.Gid);
                         fileCount++;
                         restoredBytes += entry.Length;
                         break;
@@ -696,6 +854,192 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
 
         return (fileCount, restoredBytes);
     }
+
+    private static async Task DrainStreamToEndAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            while (await stream.ReadAsync(buffer.AsMemory(), cancellationToken) > 0)
+            {
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    internal static async Task EncryptFileAesGcmV2Async(
+        string inputPath,
+        string outputPath,
+        byte[] key,
+        byte[] aad,
+        int chunkSize,
+        CancellationToken cancellationToken)
+    {
+        var baseNonce = RandomNumberGenerator.GetBytes(ChunkedBaseNonceSize);
+        var header = new byte[EncryptedChunkedMagic.Length + ChunkedBaseNonceSize + 4];
+        Buffer.BlockCopy(EncryptedChunkedMagic, 0, header, 0, EncryptedChunkedMagic.Length);
+        Buffer.BlockCopy(baseNonce, 0, header, EncryptedChunkedMagic.Length, ChunkedBaseNonceSize);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(EncryptedChunkedMagic.Length + ChunkedBaseNonceSize, 4), chunkSize);
+
+        var plainBuf = new byte[chunkSize];
+        var cipherBuf = new byte[chunkSize];
+        var lenPrefix = new byte[4];
+        var tag = new byte[AesGcmTagSize];
+        var nonce = new byte[AesGcmNonceSize];
+        Buffer.BlockCopy(baseNonce, 0, nonce, 0, ChunkedBaseNonceSize);
+        var chunkAad = new byte[aad.Length + 5];
+        Buffer.BlockCopy(aad, 0, chunkAad, 0, aad.Length);
+
+        using var aes = new AesGcm(key, AesGcmTagSize);
+        await using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 256 * 1024, useAsync: true);
+        await using var output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true);
+        await output.WriteAsync(header, cancellationToken);
+
+        var remaining = input.Length;
+        uint chunkIndex = 0;
+        do
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var toRead = (int)Math.Min(chunkSize, remaining);
+            if (toRead > 0)
+            {
+                await input.ReadExactlyAsync(plainBuf.AsMemory(0, toRead), cancellationToken);
+                remaining -= toRead;
+            }
+
+            var isFinal = remaining == 0;
+            BinaryPrimitives.WriteUInt32BigEndian(nonce.AsSpan(ChunkedBaseNonceSize, 4), chunkIndex);
+            BinaryPrimitives.WriteUInt32BigEndian(chunkAad.AsSpan(aad.Length, 4), chunkIndex);
+            chunkAad[aad.Length + 4] = isFinal ? (byte)1 : (byte)0;
+
+            aes.Encrypt(nonce, plainBuf.AsSpan(0, toRead), cipherBuf.AsSpan(0, toRead), tag, chunkAad);
+
+            BinaryPrimitives.WriteInt32BigEndian(lenPrefix, toRead);
+            await output.WriteAsync(lenPrefix, cancellationToken);
+            await output.WriteAsync(tag, cancellationToken);
+            if (toRead > 0)
+            {
+                await output.WriteAsync(cipherBuf.AsMemory(0, toRead), cancellationToken);
+            }
+
+            chunkIndex++;
+        }
+        while (remaining > 0);
+    }
+
+    internal static async Task DecryptFileAesGcmV2Async(
+        string inputPath,
+        string outputPath,
+        byte[] key,
+        byte[] aad,
+        CancellationToken cancellationToken)
+    {
+        await using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 256 * 1024, useAsync: true);
+        var headerLen = EncryptedChunkedMagic.Length + ChunkedBaseNonceSize + 4;
+        if (input.Length < headerLen)
+        {
+            throw new SandboxConflictException("Encrypted volume snapshot header is invalid.", "SnapshotCorrupted");
+        }
+
+        var header = new byte[headerLen];
+        await input.ReadExactlyAsync(header, cancellationToken);
+        if (!HasChunkedEncryptedHeader(header))
+        {
+            throw new SandboxConflictException("Encrypted volume snapshot header is invalid.", "SnapshotCorrupted");
+        }
+
+        var chunkSize = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(EncryptedChunkedMagic.Length + ChunkedBaseNonceSize, 4));
+        if (chunkSize <= 0 || chunkSize > MaxEncryptionChunkSize)
+        {
+            throw new SandboxConflictException($"Encrypted volume snapshot chunk size {chunkSize} is invalid.", "SnapshotCorrupted");
+        }
+
+        var nonce = new byte[AesGcmNonceSize];
+        Buffer.BlockCopy(header, EncryptedChunkedMagic.Length, nonce, 0, ChunkedBaseNonceSize);
+        var chunkAad = new byte[aad.Length + 5];
+        Buffer.BlockCopy(aad, 0, chunkAad, 0, aad.Length);
+
+        var cipherBuf = new byte[chunkSize];
+        var plainBuf = new byte[chunkSize];
+        var lenPrefix = new byte[4];
+        var tag = new byte[AesGcmTagSize];
+
+        using var aes = new AesGcm(key, AesGcmTagSize);
+        await using var output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 256 * 1024, useAsync: true);
+
+        uint chunkIndex = 0;
+        var decryptedChunks = 0;
+        while (input.Position < input.Length)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (input.Length - input.Position < 4 + AesGcmTagSize)
+            {
+                throw new SandboxConflictException("Encrypted volume snapshot chunk header is truncated.", "SnapshotCorrupted");
+            }
+
+            await input.ReadExactlyAsync(lenPrefix, cancellationToken);
+            var plainLen = BinaryPrimitives.ReadInt32BigEndian(lenPrefix);
+            if (plainLen < 0 || plainLen > chunkSize || input.Length - input.Position < AesGcmTagSize + plainLen)
+            {
+                throw new SandboxConflictException("Encrypted volume snapshot chunk length is invalid.", "SnapshotCorrupted");
+            }
+
+            await input.ReadExactlyAsync(tag, cancellationToken);
+            if (plainLen > 0)
+            {
+                await input.ReadExactlyAsync(cipherBuf.AsMemory(0, plainLen), cancellationToken);
+            }
+
+            var isFinal = input.Position == input.Length;
+            BinaryPrimitives.WriteUInt32BigEndian(nonce.AsSpan(ChunkedBaseNonceSize, 4), chunkIndex);
+            BinaryPrimitives.WriteUInt32BigEndian(chunkAad.AsSpan(aad.Length, 4), chunkIndex);
+            chunkAad[aad.Length + 4] = isFinal ? (byte)1 : (byte)0;
+
+            try
+            {
+                aes.Decrypt(nonce, cipherBuf.AsSpan(0, plainLen), tag, plainBuf.AsSpan(0, plainLen), chunkAad);
+            }
+            catch (CryptographicException ex)
+            {
+                throw new SandboxConflictException($"Failed to decrypt volume snapshot: {ex.Message}", "SnapshotDecryptionFailed");
+            }
+
+            if (plainLen > 0)
+            {
+                await output.WriteAsync(plainBuf.AsMemory(0, plainLen), cancellationToken);
+            }
+
+            chunkIndex++;
+            decryptedChunks++;
+        }
+
+        if (decryptedChunks == 0)
+        {
+            throw new SandboxConflictException("Encrypted volume snapshot contains no data chunks.", "SnapshotCorrupted");
+        }
+    }
+
+    private static void TryRestoreUnixOwnership(string path, int uid, int gid)
+    {
+        if (!OperatingSystem.IsLinux() || (uid == 0 && gid == 0))
+        {
+            return;
+        }
+
+        try
+        {
+            _ = LinuxLchown(path, (uint)uid, (uint)gid);
+        }
+        catch
+        {
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "lchown", SetLastError = true)]
+    private static extern int LinuxLchown([MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, uint owner, uint group);
 
     internal static byte[] EncryptAesGcm(byte[] plaintext, byte[] key, byte[] aad)
     {
@@ -745,6 +1089,20 @@ public sealed partial class LocalManagedVolumeManager : IManagedVolumeManager, I
            && payload[1] == EncryptedMagic[1]
            && payload[2] == EncryptedMagic[2]
            && payload[3] == EncryptedMagic[3];
+
+    private static bool HasChunkedEncryptedHeader(byte[] payload)
+        => payload.Length >= EncryptedChunkedMagic.Length
+           && payload[0] == EncryptedChunkedMagic[0]
+           && payload[1] == EncryptedChunkedMagic[1]
+           && payload[2] == EncryptedChunkedMagic[2]
+           && payload[3] == EncryptedChunkedMagic[3];
+
+    private static bool HasZstdHeader(byte[] payload)
+        => payload.Length >= ZstdMagic.Length
+           && payload[0] == ZstdMagic[0]
+           && payload[1] == ZstdMagic[1]
+           && payload[2] == ZstdMagic[2]
+           && payload[3] == ZstdMagic[3];
 
     private static byte[] BuildAad(string volumeId, long generation)
         => Encoding.UTF8.GetBytes($"{volumeId}:{generation}");

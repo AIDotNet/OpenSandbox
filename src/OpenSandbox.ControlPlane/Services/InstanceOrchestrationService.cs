@@ -26,7 +26,8 @@ public sealed partial class InstanceOrchestrationService(
     SecretProtectionService secretProtection,
     PreviewRoutingService previewRouting,
     AuditLogService auditLog,
-    IOptions<ControlPlaneOptions> optionsAccessor)
+    IOptions<ControlPlaneOptions> optionsAccessor,
+    NodeTelemetryRegistry? telemetryRegistry = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -233,8 +234,34 @@ public sealed partial class InstanceOrchestrationService(
         else
         {
             var nodes = await dbContext.Nodes.ToListAsync(cancellationToken);
-            var effectivePreferredNodeId = request.PreferredNodeId
-                ?? (existingVolume is { CurrentNodeId: { } warmNodeId, State: "Cached" } ? warmNodeId : null);
+            var (poolCpuOvercommit, poolMemOvercommit, poolStrategy) = optionsAccessor.Value.ResolveSchedulingPolicy(pool);
+            var liveTelemetry = telemetryRegistry?.GetFreshSnapshot();
+            var minAvailMem = optionsAccessor.Value.MinNodeAvailableMemoryMiB;
+            var minAvailDisk = optionsAccessor.Value.MinNodeAvailableDiskGiB;
+            Guid? effectivePreferredNodeId = request.PreferredNodeId;
+            if (!effectivePreferredNodeId.HasValue
+                && existingVolume is { CurrentNodeId: { } warmNodeId, State: "Cached" })
+            {
+                var warmNode = nodes.FirstOrDefault(n => n.Id == warmNodeId);
+                NodeTelemetrySnapshot? warmTelemetry = null;
+                _ = liveTelemetry?.TryGetValue(warmNodeId, out warmTelemetry);
+                if (warmNode != null
+                    && warmNode.Status == NodeStatus.Active
+                    && warmNode.HealthStatus != NodeHealthStatus.Unhealthy
+                    && NodeScheduler.MatchesSelector(warmNode, mergedSelector)
+                    && NodeScheduler.FitsSingleInstance(warmNode, cpuMillis, memoryMiB)
+                    && NodeScheduler.HasLiveHeadroom(warmTelemetry, minAvailMem, minAvailDisk)
+                    && NodeScheduler.HasCapacity(
+                        warmNode,
+                        cpuMillis,
+                        memoryMiB,
+                        checkSandboxSlot: true,
+                        poolCpuOvercommit,
+                        poolMemOvercommit))
+                {
+                    effectivePreferredNodeId = warmNodeId;
+                }
+            }
 
             selectedNode = scheduler.SelectNode(nodes, new SchedulingRequest(
                 RequestedCpuMillis: cpuMillis,
@@ -242,9 +269,13 @@ public sealed partial class InstanceOrchestrationService(
                 NodeSelector: mergedSelector,
                 PreferredRegion: request.PreferredRegion,
                 PreferredNodeId: effectivePreferredNodeId,
-                Strategy: optionsAccessor.Value.SchedulingStrategy,
-                CpuOvercommitRatio: optionsAccessor.Value.CpuOvercommitRatio,
-                MemoryOvercommitRatio: optionsAccessor.Value.MemoryOvercommitRatio));
+                Strategy: poolStrategy,
+                CpuOvercommitRatio: poolCpuOvercommit,
+                MemoryOvercommitRatio: poolMemOvercommit,
+                EnforceSingleInstanceFitsNode: true,
+                LiveTelemetry: liveTelemetry,
+                MinAvailableMemoryMiB: minAvailMem,
+                MinAvailableDiskGiB: minAvailDisk));
 
             nodeToken = string.IsNullOrWhiteSpace(selectedNode.ApiTokenCipherText)
                 ? string.Empty
@@ -339,6 +370,11 @@ public sealed partial class InstanceOrchestrationService(
             if (!string.IsNullOrWhiteSpace(existingVolume?.ExternalRef))
             {
                 metadata["storageId"] = existingVolume.ExternalRef;
+            }
+
+            if (!string.IsNullOrWhiteSpace(pool))
+            {
+                metadata["pool"] = pool;
             }
 
             var createSandboxRequest = new CreateSandboxRequest
@@ -608,18 +644,27 @@ public sealed partial class InstanceOrchestrationService(
 
             var volume = instance.Volume;
             var isArchivedOnly = string.Equals(volume?.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase);
+            var effectiveSelector = BuildEffectiveSelector(instance, instance.Pool);
             var canHotStart = !isArchivedOnly
                 && !string.IsNullOrWhiteSpace(instance.SandboxId)
                 && node.Status == NodeStatus.Active
                 && node.HealthStatus != NodeHealthStatus.Unhealthy
+                && NodeScheduler.MatchesSelector(node, effectiveSelector)
+                && NodeScheduler.FitsSingleInstance(node, instance.CpuMillis, instance.MemoryMiB)
                 && HasNodeCapacityForWake(node, instance);
 
             if (!canHotStart)
             {
                 var isPaidPool = IsPaidPool(instance);
                 var canColdWake = CanColdWakeFromS3(volume);
+                var isDeferredMigration = string.IsNullOrWhiteSpace(instance.SandboxId)
+                    && volume != null
+                    && volume.SyncedGeneration > 0
+                    && volume.SyncedGeneration >= volume.Generation
+                    && (string.Equals(volume.State, "Cached", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(volume.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase));
 
-                if (isPaidPool && startRequest?.AllowFallbackSnapshot != true)
+                if (isPaidPool && !isDeferredMigration && startRequest?.AllowFallbackSnapshot != true)
                 {
                     if (node.HealthStatus == NodeHealthStatus.Unhealthy || node.Status != NodeStatus.Active)
                     {
@@ -633,7 +678,7 @@ public sealed partial class InstanceOrchestrationService(
 
                 if (canColdWake)
                 {
-                    return await ColdWakeInstanceOnAnotherNodeAsync(caller, instance, tenant, node, token, volume!, startRequest, cancellationToken);
+                    return await ColdWakeInstanceOnAnotherNodeAsync(caller, instance, tenant, node, token, volume, startRequest, cancellationToken);
                 }
 
                 EnsureNodeHasCapacityForWake(node, instance);
@@ -1085,6 +1130,10 @@ public sealed partial class InstanceOrchestrationService(
             ["instanceSlug"] = instance.Slug,
             ["managedBy"] = "opensandbox-controlplane"
         };
+        if (!string.IsNullOrWhiteSpace(instance.Pool))
+        {
+            metadata["pool"] = instance.Pool;
+        }
         if (volume != null)
         {
             metadata["volumeName"] = volume.VolumeName;
@@ -1177,68 +1226,84 @@ public sealed partial class InstanceOrchestrationService(
         Tenant tenant,
         SandboxNode originalNode,
         string originalNodeToken,
-        SandboxVolume volume,
+        SandboxVolume? volume,
         StartInstanceRequest? startRequest,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SandboxNode? preferredTargetNode = null,
+        string auditAction = "instance.cold_wake",
+        string? customStatusReason = null,
+        string? customStatusMessage = null)
     {
-        if (volume.LeaseNodeId.HasValue && volume.LeaseNodeId.Value != originalNode.Id)
+        if (volume != null && volume.LeaseNodeId.HasValue && volume.LeaseNodeId.Value != originalNode.Id)
         {
             throw new SandboxConflictException(
                 $"Volume '{volume.VolumeName}' is currently leased by another node.",
                 "VolumeLeaseConflict");
         }
 
-        var allNodes = await dbContext.Nodes.ToListAsync(cancellationToken);
-        var isArchivedOnly = string.Equals(volume.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase);
-        var candidateNodes = isArchivedOnly
-            ? allNodes
-            : allNodes.Where(n => n.Id != originalNode.Id).ToList();
-        var selector = DeserializeOrDefault<Dictionary<string, string>>(instance.NodeSelectorJson);
-        if ((selector == null || selector.Count == 0) && !string.IsNullOrWhiteSpace(instance.Pool))
+        SandboxNode targetNode;
+        var isArchivedOnly = string.Equals(volume?.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase);
+        if (preferredTargetNode != null)
         {
-            selector = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["pool"] = instance.Pool
-            };
+            targetNode = preferredTargetNode;
         }
+        else
+        {
+            var allNodes = await dbContext.Nodes.ToListAsync(cancellationToken);
+            var candidateNodes = isArchivedOnly
+                ? allNodes
+                : allNodes.Where(n => n.Id != originalNode.Id).ToList();
+            var selector = BuildEffectiveSelector(instance, instance.Pool);
 
-        var targetNode = scheduler.SelectNode(candidateNodes, new SchedulingRequest(
-            RequestedCpuMillis: instance.CpuMillis,
-            RequestedMemoryMiB: instance.MemoryMiB,
-            NodeSelector: selector,
-            PreferredRegion: originalNode.Region,
-            PreferredNodeId: null,
-            Strategy: optionsAccessor.Value.SchedulingStrategy,
-            CpuOvercommitRatio: optionsAccessor.Value.CpuOvercommitRatio,
-            MemoryOvercommitRatio: optionsAccessor.Value.MemoryOvercommitRatio));
+            var (wakeCpuOvercommit, wakeMemOvercommit, wakeStrategy) = optionsAccessor.Value.ResolveSchedulingPolicy(instance.Pool);
+            targetNode = scheduler.SelectNode(candidateNodes, new SchedulingRequest(
+                RequestedCpuMillis: instance.CpuMillis,
+                RequestedMemoryMiB: instance.MemoryMiB,
+                NodeSelector: selector,
+                PreferredRegion: originalNode.Region,
+                PreferredNodeId: null,
+                Strategy: wakeStrategy,
+                CpuOvercommitRatio: wakeCpuOvercommit,
+                MemoryOvercommitRatio: wakeMemOvercommit,
+                EnforceSingleInstanceFitsNode: true,
+                LiveTelemetry: telemetryRegistry?.GetFreshSnapshot(),
+                MinAvailableMemoryMiB: optionsAccessor.Value.MinNodeAvailableMemoryMiB,
+                MinAvailableDiskGiB: optionsAccessor.Value.MinNodeAvailableDiskGiB));
+        }
 
         var targetToken = string.IsNullOrWhiteSpace(targetNode.ApiTokenCipherText)
             ? string.Empty
             : secretProtection.UnprotectNodeToken(targetNode.ApiTokenCipherText);
 
         var s3 = optionsAccessor.Value.S3;
-        volume.LeaseNodeId = targetNode.Id;
-        volume.State = "Restoring";
-        volume.UpdatedAt = DateTimeOffset.UtcNow;
-        await dbContext.SaveChangesAsync(cancellationToken);
+        if (volume != null)
+        {
+            volume.LeaseNodeId = targetNode.Id;
+            volume.State = "Restoring";
+            volume.UpdatedAt = DateTimeOffset.UtcNow;
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
 
         CreateSandboxResponse created;
         try
         {
-            await nodeGateway.PullVolumeS3Async(
-                targetNode.BaseUrl,
-                targetToken,
-                volume.VolumeName,
-                new PullVolumeS3Request
-                {
-                    S3 = BuildS3TargetDto(s3),
-                    ExpectedGeneration = volume.SyncedGeneration,
-                    SnapshotKey = volume.S3SnapshotKey,
-                    ExpectedSha256 = volume.S3SnapshotSha256,
-                    SizeGb = volume.SizeGb,
-                    EncryptionKeyBase64 = DeriveVolumeEncryptionKeyBase64(s3, volume.VolumeName)
-                },
-                cancellationToken);
+            if (volume != null)
+            {
+                await nodeGateway.PullVolumeS3Async(
+                    targetNode.BaseUrl,
+                    targetToken,
+                    volume.VolumeName,
+                    new PullVolumeS3Request
+                    {
+                        S3 = BuildS3TargetDto(s3),
+                        ExpectedGeneration = volume.SyncedGeneration,
+                        SnapshotKey = volume.S3SnapshotKey,
+                        ExpectedSha256 = volume.S3SnapshotSha256,
+                        SizeGb = volume.SizeGb,
+                        EncryptionKeyBase64 = DeriveVolumeEncryptionKeyBase64(s3, volume.VolumeName)
+                    },
+                    cancellationToken);
+            }
 
             var env = new Dictionary<string, string>(StringComparer.Ordinal);
             if (!string.IsNullOrWhiteSpace(instance.EncryptedEnvJson))
@@ -1275,12 +1340,19 @@ public sealed partial class InstanceOrchestrationService(
                 ["tenantId"] = tenant.Id.ToString(),
                 ["tenantSlug"] = tenant.Slug,
                 ["instanceSlug"] = instance.Slug,
-                ["managedBy"] = "opensandbox-controlplane",
-                ["volumeName"] = volume.VolumeName
+                ["managedBy"] = "opensandbox-controlplane"
             };
-            if (!string.IsNullOrWhiteSpace(volume.ExternalRef))
+            if (!string.IsNullOrWhiteSpace(instance.Pool))
             {
-                coldMetadata["storageId"] = volume.ExternalRef;
+                coldMetadata["pool"] = instance.Pool;
+            }
+            if (volume != null)
+            {
+                coldMetadata["volumeName"] = volume.VolumeName;
+                if (!string.IsNullOrWhiteSpace(volume.ExternalRef))
+                {
+                    coldMetadata["storageId"] = volume.ExternalRef;
+                }
             }
 
             var createReq = new CreateSandboxRequest
@@ -1298,21 +1370,22 @@ public sealed partial class InstanceOrchestrationService(
                 },
                 Runtime = instance.Runtime,
                 RestartPolicy = instance.RestartPolicy,
-                Volumes =
-                [
-                    new VolumeSpec
-                    {
-                        Name = volume.VolumeName,
-                        MountPath = instance.VolumeMountPath ?? volume.MountPath,
-                        ReadOnly = instance.VolumeReadOnly ? true : null,
-                        Managed = new ManagedVolume
+                Volumes = volume != null
+                    ? [
+                        new VolumeSpec
                         {
                             Name = volume.VolumeName,
-                            SizeGb = volume.SizeGb,
-                            S3SyncPolicy = IsPaidPool(instance) ? "periodic" : "on-stop"
+                            MountPath = instance.VolumeMountPath ?? volume.MountPath,
+                            ReadOnly = instance.VolumeReadOnly ? true : null,
+                            Managed = new ManagedVolume
+                            {
+                                Name = volume.VolumeName,
+                                SizeGb = volume.SizeGb,
+                                S3SyncPolicy = IsPaidPool(instance) ? "periodic" : "on-stop"
+                            }
                         }
-                    }
-                ],
+                    ]
+                    : null,
                 Env = env.Count > 0 ? env : null,
                 NetworkPolicy = new NetworkPolicy { DefaultAction = instance.NetworkPolicyAction },
                 Metadata = coldMetadata,
@@ -1323,10 +1396,14 @@ public sealed partial class InstanceOrchestrationService(
         }
         catch
         {
-            volume.LeaseNodeId = null;
-            volume.State = isArchivedOnly ? "ArchivedOnly" : "Cached";
-            volume.UpdatedAt = DateTimeOffset.UtcNow;
-            await dbContext.SaveChangesAsync(CancellationToken.None);
+            if (volume != null)
+            {
+                volume.LeaseNodeId = null;
+                volume.State = isArchivedOnly ? "ArchivedOnly" : "Cached";
+                volume.UpdatedAt = DateTimeOffset.UtcNow;
+                await dbContext.SaveChangesAsync(CancellationToken.None);
+            }
+
             throw;
         }
 
@@ -1342,16 +1419,22 @@ public sealed partial class InstanceOrchestrationService(
         instance.SandboxId = created.Id;
         instance.ContainerId = created.ContainerId;
         instance.State = created.Status?.State ?? SandboxStateNames.Running;
-        instance.StatusReason = "cold_woken_from_s3";
-        instance.StatusMessage = $"Migrated from '{originalNode.Name}' to '{targetNode.Name}' at generation {volume.SyncedGeneration}.";
+        instance.StatusReason = customStatusReason ?? "cold_woken_from_s3";
+        instance.StatusMessage = customStatusMessage
+            ?? (volume != null
+                ? $"Migrated from '{originalNode.Name}' to '{targetNode.Name}' at generation {volume.SyncedGeneration}."
+                : $"Migrated from '{originalNode.Name}' to '{targetNode.Name}'.");
         instance.LastActivityAt = now;
         instance.UpdatedAt = now;
 
-        volume.CurrentNodeId = targetNode.Id;
-        volume.LeaseNodeId = targetNode.Id;
-        volume.State = "Attached";
-        volume.EvictedAt = null;
-        volume.UpdatedAt = now;
+        if (volume != null)
+        {
+            volume.CurrentNodeId = targetNode.Id;
+            volume.LeaseNodeId = targetNode.Id;
+            volume.State = "Attached";
+            volume.EvictedAt = null;
+            volume.UpdatedAt = now;
+        }
 
         await dbContext.SaveChangesAsync(cancellationToken);
 
@@ -1396,11 +1479,11 @@ public sealed partial class InstanceOrchestrationService(
             instance.TenantId,
             caller.ActorName,
             caller.Role.ToString(),
-            "instance.cold_wake",
+            auditAction,
             "SandboxInstance",
             instance.Id.ToString(),
             true,
-            $"fromNode={originalNode.Name}, toNode={targetNode.Name}, generation={volume.SyncedGeneration}",
+            $"fromNode={originalNode.Name}, toNode={targetNode.Name}, generation={volume?.SyncedGeneration ?? 0}",
             cancellationToken);
 
         return instance;
@@ -1457,6 +1540,9 @@ public sealed partial class InstanceOrchestrationService(
         var newMemoryMiB = string.IsNullOrWhiteSpace(request.Memory)
             ? instance.MemoryMiB
             : ResourceQuantityParser.ParseMemoryMiB(request.Memory, instance.MemoryMiB);
+        var newPidsLimit = request.PidsLimit is > 0 ? request.PidsLimit.Value : instance.PidsLimit;
+        var targetPool = !string.IsNullOrWhiteSpace(request.Pool) ? request.Pool.Trim() : instance.Pool;
+        var targetRestartPolicy = !string.IsNullOrWhiteSpace(request.RestartPolicy) ? request.RestartPolicy.Trim() : instance.RestartPolicy;
 
         if (newCpuMillis > tenant.MaxSandboxCpuMillis)
         {
@@ -1478,19 +1564,6 @@ public sealed partial class InstanceOrchestrationService(
 
         if (consumesCompute && (cpuDelta > 0 || memDelta > 0))
         {
-            if (!NodeScheduler.HasCapacity(
-                    node,
-                    Math.Max(0, cpuDelta),
-                    Math.Max(0, memDelta),
-                    checkSandboxSlot: false,
-                    optionsAccessor.Value.CpuOvercommitRatio,
-                    optionsAccessor.Value.MemoryOvercommitRatio))
-            {
-                throw new SandboxConflictException(
-                    $"Node '{node.Name}' does not have enough capacity to resize instance '{instance.Slug}' (need +{cpuDelta}m CPU / +{memDelta}Mi memory).",
-                    "InsufficientNodeCapacity");
-            }
-
             var active = await dbContext.Instances
                 .AsNoTracking()
                 .Where(x => x.TenantId == tenant.Id && x.Id != instance.Id && x.State != SandboxStateNames.Deleted && x.State != SandboxStateNames.Stopped)
@@ -1514,31 +1587,201 @@ public sealed partial class InstanceOrchestrationService(
             }
         }
 
-        var updated = await nodeGateway.UpdateSandboxResourcesAsync(
-            node.BaseUrl,
-            token,
-            instance.SandboxId,
-            new UpdateSandboxResourcesRequest
+        var targetSelector = BuildEffectiveSelector(instance, targetPool);
+        var currentNodeUsable = node.Status == NodeStatus.Active && node.HealthStatus != NodeHealthStatus.Unhealthy;
+        var currentNodeMatchesPool = NodeScheduler.MatchesSelector(node, targetSelector);
+        var currentNodeFitsSpec = NodeScheduler.FitsSingleInstance(node, newCpuMillis, newMemoryMiB);
+        var (targetCpuOvercommit, targetMemOvercommit, _) = optionsAccessor.Value.ResolveSchedulingPolicy(targetPool);
+        var currentNodeHasCapacity = !consumesCompute
+            || (cpuDelta <= 0 && memDelta <= 0)
+            || NodeScheduler.HasCapacity(
+                node,
+                Math.Max(0, cpuDelta),
+                Math.Max(0, memDelta),
+                checkSandboxSlot: false,
+                targetCpuOvercommit,
+                targetMemOvercommit);
+
+        var needsMigration = !currentNodeUsable || !currentNodeMatchesPool || !currentNodeFitsSpec || !currentNodeHasCapacity;
+
+        if (!consumesCompute)
+        {
+            return await UpdateStoppedInstanceResourcesAsync(
+                caller,
+                instance,
+                node,
+                token,
+                newCpuMillis,
+                newMemoryMiB,
+                newPidsLimit,
+                targetPool,
+                targetRestartPolicy,
+                targetSelector,
+                needsMigration,
+                request,
+                cancellationToken);
+        }
+
+        if (!needsMigration && !string.IsNullOrWhiteSpace(instance.SandboxId))
+        {
+            try
             {
-                Cpu = request.Cpu,
-                Memory = request.Memory,
-                PidsLimit = request.PidsLimit
-            },
-            cancellationToken) ?? throw new SandboxNotFoundException("Sandbox was not found on the hosting node.");
+                var updated = await nodeGateway.UpdateSandboxResourcesAsync(
+                    node.BaseUrl,
+                    token,
+                    instance.SandboxId,
+                    new UpdateSandboxResourcesRequest
+                    {
+                        Cpu = ResourceQuantityParser.FormatCpuMillis(newCpuMillis),
+                        Memory = ResourceQuantityParser.FormatMemoryMiB(newMemoryMiB),
+                        PidsLimit = request.PidsLimit
+                    },
+                    cancellationToken);
 
-        if (consumesCompute)
-        {
-            node.AllocatedCpuMillis = Math.Max(0, node.AllocatedCpuMillis + cpuDelta);
-            node.AllocatedMemoryMiB = Math.Max(0, node.AllocatedMemoryMiB + memDelta);
+                if (updated == null)
+                {
+                    throw new SandboxNotFoundException("Sandbox was not found on the hosting node.");
+                }
+
+                node.AllocatedCpuMillis = Math.Max(0, node.AllocatedCpuMillis + cpuDelta);
+                node.AllocatedMemoryMiB = Math.Max(0, node.AllocatedMemoryMiB + memDelta);
+
+                ApplyInstanceSpecMetadata(instance, newCpuMillis, newMemoryMiB, newPidsLimit, targetPool, targetRestartPolicy, targetSelector);
+                if (!string.IsNullOrWhiteSpace(updated.Status?.State))
+                {
+                    instance.State = updated.Status.State;
+                }
+
+                instance.UpdatedAt = DateTimeOffset.UtcNow;
+                await dbContext.SaveChangesAsync(cancellationToken);
+
+                await auditLog.WriteAsync(
+                    instance.TenantId,
+                    caller.ActorName,
+                    caller.Role.ToString(),
+                    "instance.update_resources",
+                    "SandboxInstance",
+                    instance.Id.ToString(),
+                    true,
+                    $"cpu={newCpuMillis}m, mem={newMemoryMiB}Mi, pool={targetPool ?? ""}",
+                    cancellationToken);
+
+                return instance;
+            }
+            catch (Exception ex) when (request.AllowMigrate && ex is SandboxException or HttpRequestException && ex is not SandboxForbiddenException)
+            {
+                // Host Docker daemon rejected the in-place update (for example, host physical CPUs < requested NanoCpus
+                // or container missing on the node). Fall through to cross-node migration when permitted.
+            }
         }
 
-        instance.CpuMillis = newCpuMillis;
-        instance.MemoryMiB = newMemoryMiB;
-        if (!string.IsNullOrWhiteSpace(updated.Status?.State))
+        if (!request.AllowMigrate)
         {
-            instance.State = updated.Status.State;
+            throw new SandboxConflictException(
+                $"Node '{node.Name}' does not have enough capacity to resize instance '{instance.Slug}' (need +{Math.Max(0, cpuDelta)}m CPU / +{Math.Max(0, memDelta)}Mi memory).",
+                "InsufficientNodeCapacity");
         }
 
+        return await MigrateRunningInstanceForResizeAsync(
+            caller,
+            instance,
+            tenant,
+            node,
+            token,
+            newCpuMillis,
+            newMemoryMiB,
+            newPidsLimit,
+            targetPool,
+            targetRestartPolicy,
+            targetSelector,
+            request,
+            cancellationToken);
+    }
+
+    private async Task<SandboxInstance> UpdateStoppedInstanceResourcesAsync(
+        CallerIdentity caller,
+        SandboxInstance instance,
+        SandboxNode node,
+        string token,
+        int newCpuMillis,
+        long newMemoryMiB,
+        long? newPidsLimit,
+        string? targetPool,
+        string? targetRestartPolicy,
+        Dictionary<string, string>? targetSelector,
+        bool needsMigration,
+        UpdateInstanceResourcesRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (needsMigration)
+        {
+            if (request.AllowMigrate)
+            {
+                var volume = instance.Volume;
+                var isCleanlySynced = volume == null
+                    || (volume.SyncedGeneration > 0
+                        && volume.SyncedGeneration >= volume.Generation
+                        && (string.Equals(volume.State, "Cached", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(volume.State, "ArchivedOnly", StringComparison.OrdinalIgnoreCase)));
+
+                if (!isCleanlySynced && volume != null)
+                {
+                    if (!optionsAccessor.Value.S3.Enabled)
+                    {
+                        throw new SandboxConflictException(
+                            $"Cannot migrate volume '{volume.VolumeName}' to a higher-capacity node because S3 volume storage is disabled.",
+                            "S3NotConfigured");
+                    }
+
+                    await PushVolumeToS3StrictAsync(volume, node, token, cancellationToken);
+                }
+
+                // Remove the old stopped container on the undersized/old-pool node so the next wake
+                // cold-wakes cleanly on a capable target node with the new spec.
+                if (!string.IsNullOrWhiteSpace(instance.SandboxId) && node.HealthStatus != NodeHealthStatus.Unhealthy)
+                {
+                    try
+                    {
+                        await nodeGateway.DeleteSandboxAsync(node.BaseUrl, token, instance.SandboxId, CancellationToken.None);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                instance.SandboxId = string.Empty;
+                instance.ContainerId = null;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(instance.SandboxId))
+        {
+            try
+            {
+                var updated = await nodeGateway.UpdateSandboxResourcesAsync(
+                    node.BaseUrl,
+                    token,
+                    instance.SandboxId,
+                    new UpdateSandboxResourcesRequest
+                    {
+                        Cpu = ResourceQuantityParser.FormatCpuMillis(newCpuMillis),
+                        Memory = ResourceQuantityParser.FormatMemoryMiB(newMemoryMiB),
+                        PidsLimit = request.PidsLimit
+                    },
+                    cancellationToken);
+                if (updated == null)
+                {
+                    instance.SandboxId = string.Empty;
+                    instance.ContainerId = null;
+                }
+            }
+            catch (SandboxNotFoundException)
+            {
+                instance.SandboxId = string.Empty;
+                instance.ContainerId = null;
+            }
+        }
+
+        ApplyInstanceSpecMetadata(instance, newCpuMillis, newMemoryMiB, newPidsLimit, targetPool, targetRestartPolicy, targetSelector);
         instance.UpdatedAt = DateTimeOffset.UtcNow;
         await dbContext.SaveChangesAsync(cancellationToken);
 
@@ -1550,10 +1793,236 @@ public sealed partial class InstanceOrchestrationService(
             "SandboxInstance",
             instance.Id.ToString(),
             true,
-            $"cpu={newCpuMillis}m, mem={newMemoryMiB}Mi",
+            $"cpu={newCpuMillis}m, mem={newMemoryMiB}Mi, pool={targetPool ?? ""}, deferredMigration={needsMigration && request.AllowMigrate}",
             cancellationToken);
 
         return instance;
+    }
+
+    private async Task<SandboxInstance> MigrateRunningInstanceForResizeAsync(
+        CallerIdentity caller,
+        SandboxInstance instance,
+        Tenant tenant,
+        SandboxNode originalNode,
+        string originalNodeToken,
+        int newCpuMillis,
+        long newMemoryMiB,
+        long? newPidsLimit,
+        string? targetPool,
+        string? targetRestartPolicy,
+        Dictionary<string, string>? targetSelector,
+        UpdateInstanceResourcesRequest request,
+        CancellationToken cancellationToken)
+    {
+        var volume = instance.Volume;
+        if (volume != null && !optionsAccessor.Value.S3.Enabled)
+        {
+            throw new SandboxConflictException(
+                $"Node '{originalNode.Name}' cannot fit {newCpuMillis}m CPU / {newMemoryMiB}Mi memory (pool '{targetPool ?? ""}') and S3 volume migration is disabled.",
+                "InsufficientNodeCapacity");
+        }
+
+        // Pre-select the target node BEFORE stopping the running container so we fail cleanly if no node fits.
+        var allNodes = await dbContext.Nodes.ToListAsync(cancellationToken);
+        var candidateNodes = allNodes.Where(n => n.Id != originalNode.Id).ToList();
+        var (migCpuOvercommit, migMemOvercommit, migStrategy) = optionsAccessor.Value.ResolveSchedulingPolicy(targetPool);
+        var targetNode = scheduler.SelectNode(candidateNodes, new SchedulingRequest(
+            RequestedCpuMillis: newCpuMillis,
+            RequestedMemoryMiB: newMemoryMiB,
+            NodeSelector: targetSelector,
+            PreferredRegion: originalNode.Region,
+            PreferredNodeId: null,
+            Strategy: migStrategy,
+            CpuOvercommitRatio: migCpuOvercommit,
+            MemoryOvercommitRatio: migMemOvercommit,
+            EnforceSingleInstanceFitsNode: true,
+            LiveTelemetry: telemetryRegistry?.GetFreshSnapshot(),
+            MinAvailableMemoryMiB: optionsAccessor.Value.MinNodeAvailableMemoryMiB,
+            MinAvailableDiskGiB: optionsAccessor.Value.MinNodeAvailableDiskGiB));
+
+        var oldCpuMillis = instance.CpuMillis;
+        var oldMemoryMiB = instance.MemoryMiB;
+
+        // 1. Stop container on the original node so filesystem buffers flush before pushing the volume to S3.
+        if (!string.IsNullOrWhiteSpace(instance.SandboxId) && originalNode.HealthStatus != NodeHealthStatus.Unhealthy)
+        {
+            try
+            {
+                _ = await nodeGateway.StopSandboxAsync(originalNode.BaseUrl, originalNodeToken, instance.SandboxId, 10, cancellationToken);
+            }
+            catch (SandboxNotFoundException)
+            {
+            }
+        }
+
+        originalNode.ActiveSandboxes = Math.Max(0, originalNode.ActiveSandboxes - 1);
+        originalNode.AllocatedCpuMillis = Math.Max(0, originalNode.AllocatedCpuMillis - oldCpuMillis);
+        originalNode.AllocatedMemoryMiB = Math.Max(0, originalNode.AllocatedMemoryMiB - oldMemoryMiB);
+        instance.State = SandboxStateNames.Stopped;
+        instance.UpdatedAt = DateTimeOffset.UtcNow;
+
+        // 2. Push the latest volume data to S3. If this fails, roll back by restarting the container on originalNode.
+        if (volume != null)
+        {
+            try
+            {
+                await PushVolumeToS3StrictAsync(volume, originalNode, originalNodeToken, cancellationToken);
+            }
+            catch
+            {
+                if (!string.IsNullOrWhiteSpace(instance.SandboxId) && originalNode.HealthStatus != NodeHealthStatus.Unhealthy)
+                {
+                    try
+                    {
+                        _ = await nodeGateway.StartSandboxAsync(originalNode.BaseUrl, originalNodeToken, instance.SandboxId, CancellationToken.None);
+                        originalNode.ActiveSandboxes += 1;
+                        originalNode.AllocatedCpuMillis += oldCpuMillis;
+                        originalNode.AllocatedMemoryMiB += oldMemoryMiB;
+                        instance.State = SandboxStateNames.Running;
+                        volume.State = "Attached";
+                        volume.LeaseNodeId = originalNode.Id;
+                        instance.UpdatedAt = DateTimeOffset.UtcNow;
+                        await dbContext.SaveChangesAsync(CancellationToken.None);
+                    }
+                    catch
+                    {
+                        await dbContext.SaveChangesAsync(CancellationToken.None);
+                    }
+                }
+                else
+                {
+                    await dbContext.SaveChangesAsync(CancellationToken.None);
+                }
+
+                throw;
+            }
+        }
+
+        // 3. Commit the new spec & pool, then cold-wake onto targetNode.
+        ApplyInstanceSpecMetadata(instance, newCpuMillis, newMemoryMiB, newPidsLimit, targetPool, targetRestartPolicy, targetSelector);
+        await dbContext.SaveChangesAsync(cancellationToken);
+
+        var startRequest = request.ColdStartEnvOverrides is { Count: > 0 }
+            ? new StartInstanceRequest { ColdStartEnvOverrides = request.ColdStartEnvOverrides }
+            : null;
+
+        return await ColdWakeInstanceOnAnotherNodeAsync(
+            caller,
+            instance,
+            tenant,
+            originalNode,
+            originalNodeToken,
+            volume,
+            startRequest,
+            cancellationToken,
+            preferredTargetNode: targetNode,
+            auditAction: "instance.update_resources_migrate",
+            customStatusReason: "migrated_for_resize",
+            customStatusMessage: $"Migrated from '{originalNode.Name}' to '{targetNode.Name}' for resize ({newCpuMillis}m CPU / {newMemoryMiB}Mi memory).");
+    }
+
+    private async Task PushVolumeToS3StrictAsync(
+        SandboxVolume volume,
+        SandboxNode node,
+        string nodeToken,
+        CancellationToken cancellationToken)
+    {
+        var s3 = optionsAccessor.Value.S3;
+        if (volume.Generation == 0 && volume.SyncedGeneration == 0)
+        {
+            try
+            {
+                var local = await nodeGateway.EnsureVolumeAsync(
+                    node.BaseUrl,
+                    nodeToken,
+                    new CreateVolumeRequest { VolumeId = volume.VolumeName, SizeGb = volume.SizeGb },
+                    cancellationToken);
+                if (local.Generation > 0)
+                {
+                    volume.Generation = local.Generation;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        var nextGeneration = volume.Generation + 1;
+        var previousState = volume.State;
+        volume.State = "Syncing";
+        volume.UpdatedAt = DateTimeOffset.UtcNow;
+
+        PushVolumeS3Response pushResult;
+        try
+        {
+            pushResult = await nodeGateway.PushVolumeS3Async(
+                node.BaseUrl,
+                nodeToken,
+                volume.VolumeName,
+                new PushVolumeS3Request
+                {
+                    S3 = BuildS3TargetDto(s3),
+                    ExpectedGeneration = volume.Generation,
+                    NextGeneration = nextGeneration,
+                    EncryptionKeyBase64 = DeriveVolumeEncryptionKeyBase64(s3, volume.VolumeName)
+                },
+                cancellationToken);
+        }
+        catch
+        {
+            volume.State = string.Equals(previousState, "Syncing", StringComparison.OrdinalIgnoreCase)
+                ? "LocalOnly"
+                : previousState;
+            volume.UpdatedAt = DateTimeOffset.UtcNow;
+            throw;
+        }
+
+        volume.Generation = pushResult.Generation;
+        volume.SyncedGeneration = pushResult.Generation;
+        volume.S3SnapshotKey = pushResult.SnapshotKey;
+        volume.S3SnapshotSha256 = pushResult.Sha256;
+        volume.LastSyncedAt = pushResult.SyncedAt;
+        volume.LeaseNodeId = null;
+        volume.State = "Cached";
+        volume.UpdatedAt = DateTimeOffset.UtcNow;
+    }
+
+    private static Dictionary<string, string>? BuildEffectiveSelector(SandboxInstance instance, string? effectivePool)
+    {
+        var selector = DeserializeOrDefault<Dictionary<string, string>>(instance.NodeSelectorJson);
+        var copy = selector != null
+            ? new Dictionary<string, string>(selector, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(effectivePool))
+        {
+            copy["pool"] = effectivePool.Trim();
+        }
+
+        return copy.Count > 0 ? copy : null;
+    }
+
+    private static void ApplyInstanceSpecMetadata(
+        SandboxInstance instance,
+        int newCpuMillis,
+        long newMemoryMiB,
+        long? newPidsLimit,
+        string? targetPool,
+        string? targetRestartPolicy,
+        Dictionary<string, string>? targetSelector)
+    {
+        instance.CpuMillis = newCpuMillis;
+        instance.MemoryMiB = newMemoryMiB;
+        instance.PidsLimit = newPidsLimit;
+        instance.Pool = targetPool;
+        instance.RestartPolicy = targetRestartPolicy;
+        instance.NodeSelectorJson = targetSelector is { Count: > 0 }
+            ? JsonSerializer.Serialize(targetSelector, JsonOptions)
+            : null;
+        if (instance.Volume != null && !string.IsNullOrWhiteSpace(targetPool))
+        {
+            instance.Volume.Pool = targetPool;
+        }
     }
 
     public Task DeleteInstanceAsync(CallerIdentity caller, Guid instanceId, CancellationToken cancellationToken)
@@ -2000,13 +2469,19 @@ public sealed partial class InstanceOrchestrationService(
 
     private bool HasNodeCapacityForWake(SandboxNode node, SandboxInstance instance)
     {
-        return NodeScheduler.HasCapacity(
-            node,
-            instance.CpuMillis,
-            instance.MemoryMiB,
-            checkSandboxSlot: true,
-            optionsAccessor.Value.CpuOvercommitRatio,
-            optionsAccessor.Value.MemoryOvercommitRatio);
+        var (cpuOvercommit, memOvercommit, _) = optionsAccessor.Value.ResolveSchedulingPolicy(instance.Pool);
+        var liveSnap = telemetryRegistry?.GetFresh(node.Id);
+        return NodeScheduler.HasLiveHeadroom(
+                liveSnap,
+                optionsAccessor.Value.MinNodeAvailableMemoryMiB,
+                optionsAccessor.Value.MinNodeAvailableDiskGiB)
+            && NodeScheduler.HasCapacity(
+                node,
+                instance.CpuMillis,
+                instance.MemoryMiB,
+                checkSandboxSlot: true,
+                cpuOvercommit,
+                memOvercommit);
     }
 
     private void EnsureNodeHasCapacityForWake(SandboxNode node, SandboxInstance instance)

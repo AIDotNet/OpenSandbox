@@ -58,6 +58,7 @@ public sealed class NodeHealthBackgroundService(
         var dbContext = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
         var gateway = scope.ServiceProvider.GetRequiredService<ISandboxNodeGateway>();
         var secrets = scope.ServiceProvider.GetRequiredService<SecretProtectionService>();
+        var telemetryRegistry = scope.ServiceProvider.GetService<NodeTelemetryRegistry>();
 
         var nodes = await dbContext.Nodes.ToListAsync(cancellationToken);
         if (nodes.Count == 0)
@@ -99,12 +100,29 @@ public sealed class NodeHealthBackgroundService(
                 var token = string.IsNullOrWhiteSpace(node.ApiTokenCipherText)
                     ? string.Empty
                     : secrets.UnprotectNodeToken(node.ApiTokenCipherText);
-                var ok = await gateway.PingAsync(node.BaseUrl, token, cancellationToken);
+                var (ok, telemetry) = await gateway.ProbeNodeAsync(node.BaseUrl, token, cancellationToken);
                 node.HealthStatus = ok ? NodeHealthStatus.Healthy : NodeHealthStatus.Unhealthy;
-                node.LastHealthMessage = ok ? "OK" : "Ping failed";
+                if (ok && telemetry != null)
+                {
+                    telemetryRegistry?.Update(node.Id, telemetry, now);
+                    node.LastHealthMessage =
+                        $"OK (mem={telemetry.AvailableMemoryMiB / 1024.0:F1}/{telemetry.TotalMemoryMiB / 1024.0:F1}GiB free, " +
+                        $"swap={telemetry.AvailableSwapMiB / 1024.0:F1}/{telemetry.TotalSwapMiB / 1024.0:F1}GiB free, " +
+                        $"disk={telemetry.DiskAvailableGiB}GiB free, load={telemetry.LoadAverage1m:F2})";
+                }
+                else
+                {
+                    if (!ok)
+                    {
+                        telemetryRegistry?.Clear(node.Id);
+                    }
+
+                    node.LastHealthMessage = ok ? "OK" : "Ping failed";
+                }
             }
             catch (Exception ex)
             {
+                telemetryRegistry?.Clear(node.Id);
                 node.HealthStatus = NodeHealthStatus.Unhealthy;
                 node.LastHealthMessage = ex.Message;
             }

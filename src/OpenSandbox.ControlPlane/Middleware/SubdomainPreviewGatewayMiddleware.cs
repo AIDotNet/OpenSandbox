@@ -111,6 +111,7 @@ public sealed class SubdomainPreviewGatewayMiddleware(RequestDelegate next)
                 && string.Equals(trackedInstance.State, SandboxStateNames.Stopped, StringComparison.OrdinalIgnoreCase))
             {
                 var node = trackedInstance.Node;
+                var (cpuOvercommit, memOvercommit, _) = optionsAccessor.Value.ResolveSchedulingPolicy(trackedInstance.Pool);
                 if (node == null
                     || node.HealthStatus == NodeHealthStatus.Unhealthy
                     || !NodeScheduler.HasCapacity(
@@ -118,8 +119,8 @@ public sealed class SubdomainPreviewGatewayMiddleware(RequestDelegate next)
                         trackedInstance.CpuMillis,
                         trackedInstance.MemoryMiB,
                         checkSandboxSlot: true,
-                        optionsAccessor.Value.CpuOvercommitRatio,
-                        optionsAccessor.Value.MemoryOvercommitRatio))
+                        cpuOvercommit,
+                        memOvercommit))
                 {
                     httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                     await httpContext.Response.WriteAsJsonAsync(new

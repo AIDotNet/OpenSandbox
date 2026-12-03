@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# =============================================================================
+# osb-net-isolate — L2 bridge port isolation daemon for br-osb-cloud
+# =============================================================================
+# Enforces Linux bridge port isolation (`isolated on`) on every sandbox veth
+# enslaved to `br-osb-cloud`, preventing all L2 lateral visibility (ARP,
+# broadcast, multicast, unicast) between sibling sandboxes while keeping
+# container <-> bridge gateway traffic (DNS, egress, preview proxy) intact.
+# =============================================================================
+set -euo pipefail
+
+BRIDGE="${1:-br-osb-cloud}"
+
+isolate_dev() {
+    local dev="$1"
+    [ -n "$dev" ] || return 0
+    bridge link set dev "$dev" isolated on 2>/dev/null || true
+}
+
+isolate_all() {
+    [ -d "/sys/class/net/${BRIDGE}/brif" ] || return 0
+    for p in "/sys/class/net/${BRIDGE}/brif/"*; do
+        [ -e "$p" ] || continue
+        isolate_dev "$(basename "$p")"
+    done
+}
+
+isolate_all
+
+if [ "${2:-}" = "--once" ]; then
+    exit 0
+fi
+
+# Watch netlink link events in real time so newly created sandbox veths are isolated immediately.
+ip -o monitor link | while IFS= read -r line; do
+    case "$line" in
+        *"master ${BRIDGE} "*)
+            dev=$(awk -F': ' '{print $2}' <<<"$line" | cut -d'@' -f1)
+            isolate_dev "$dev"
+            ;;
+    esac
+done

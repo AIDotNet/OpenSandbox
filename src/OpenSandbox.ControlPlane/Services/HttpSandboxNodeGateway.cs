@@ -21,6 +21,11 @@ public sealed record NodeVolumeFileDownload(
 public interface ISandboxNodeGateway
 {
     Task<bool> PingAsync(string baseUrl, string apiToken, CancellationToken cancellationToken);
+    async Task<(bool Ok, NodeHostTelemetry? Telemetry)> ProbeNodeAsync(string baseUrl, string apiToken, CancellationToken cancellationToken)
+    {
+        var ok = await PingAsync(baseUrl, apiToken, cancellationToken);
+        return (ok, null);
+    }
     Task<CreateSandboxResponse> CreateSandboxAsync(string baseUrl, string apiToken, CreateSandboxRequest request, CancellationToken cancellationToken);
     Task<SandboxInfoResponse?> GetSandboxAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
     Task<SandboxUsageResponse?> GetStatsAsync(string baseUrl, string apiToken, string sandboxId, CancellationToken cancellationToken);
@@ -63,10 +68,29 @@ public sealed class HttpSandboxNodeGateway(IHttpClientFactory httpClientFactory)
 
     public async Task<bool> PingAsync(string baseUrl, string apiToken, CancellationToken cancellationToken)
     {
+        var (ok, _) = await ProbeNodeAsync(baseUrl, apiToken, cancellationToken);
+        return ok;
+    }
+
+    public async Task<(bool Ok, NodeHostTelemetry? Telemetry)> ProbeNodeAsync(string baseUrl, string apiToken, CancellationToken cancellationToken)
+    {
         using var request = CreateRequest(HttpMethod.Get, Combine(baseUrl, "/v1/ping"), apiToken);
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(request, cancellationToken);
-        return response.IsSuccessStatusCode;
+        if (!response.IsSuccessStatusCode)
+        {
+            return (false, null);
+        }
+
+        try
+        {
+            var ping = await response.Content.ReadFromJsonAsync<PingResponse>(JsonOptions, cancellationToken);
+            return (true, ping?.Host);
+        }
+        catch
+        {
+            return (true, null);
+        }
     }
 
     public async Task<CreateSandboxResponse> CreateSandboxAsync(string baseUrl, string apiToken, CreateSandboxRequest requestBody, CancellationToken cancellationToken)

@@ -66,10 +66,54 @@ public sealed class ControlPlaneOptions
     /// </summary>
     public double MemoryOvercommitRatio { get; set; } = 8.0;
 
+    /// <summary>
+    /// Optional per-pool scheduling overrides (e.g. "free" with higher overcommit + BinPacking, "paid" with lower overcommit + LeastAllocated).
+    /// </summary>
+    public Dictionary<string, PoolSchedulingPolicy> PoolPolicies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Minimum live host available physical memory (MiB) required to schedule a new or waking sandbox when telemetry is available.
+    /// Set &lt;= 0 to disable.
+    /// </summary>
+    public long MinNodeAvailableMemoryMiB { get; set; } = 1024;
+
+    /// <summary>
+    /// Minimum live host available volume disk space (GiB) required to schedule a new or waking sandbox when telemetry is available.
+    /// Set &lt;= 0 to disable.
+    /// </summary>
+    public long MinNodeAvailableDiskGiB { get; set; } = 15;
+
+    public (double CpuOvercommitRatio, double MemoryOvercommitRatio, string Strategy) ResolveSchedulingPolicy(string? pool)
+    {
+        if (!string.IsNullOrWhiteSpace(pool))
+        {
+            var trimmed = pool.Trim();
+            foreach (var (key, policy) in PoolPolicies)
+            {
+                if (string.Equals(key, trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (
+                        policy.CpuOvercommitRatio ?? CpuOvercommitRatio,
+                        policy.MemoryOvercommitRatio ?? MemoryOvercommitRatio,
+                        string.IsNullOrWhiteSpace(policy.Strategy) ? SchedulingStrategy : policy.Strategy.Trim());
+                }
+            }
+        }
+
+        return (CpuOvercommitRatio, MemoryOvercommitRatio, SchedulingStrategy);
+    }
+
     public PreviewGatewayOptions Preview { get; set; } = new();
     public OidcAuthOptions Oidc { get; set; } = new();
     public S3StorageOptions S3 { get; set; } = new();
     public VolumeCacheEvictionOptions VolumeEviction { get; set; } = new();
+}
+
+public sealed class PoolSchedulingPolicy
+{
+    public double? CpuOvercommitRatio { get; set; }
+    public double? MemoryOvercommitRatio { get; set; }
+    public string? Strategy { get; set; }
 }
 
 public sealed class VolumeCacheEvictionOptions

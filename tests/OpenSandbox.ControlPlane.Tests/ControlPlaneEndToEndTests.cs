@@ -1246,6 +1246,254 @@ public sealed class ControlPlaneEndToEndTests
         Assert.Equal(HttpStatusCode.NoContent, delVol.StatusCode);
     }
 
+    [Fact]
+    public async Task UpdateResources_AutoMigratesRunningInstance_ToHigherSpecPoolNode_PreservingVolume()
+    {
+        var fakeGateway = new FakeNodeGateway();
+        using var proxyHandler = new StubProxyMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var masterKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+        await using var harness = await TestControlPlaneHarness.CreateAsync(
+            fakeGateway,
+            proxyHandler,
+            configureOptions: o =>
+            {
+                o.S3.Enabled = true;
+                o.S3.Endpoint = "http://s3.internal:9000";
+                o.S3.Bucket = "octopus-cloud";
+                o.S3.Region = "ap-east-1";
+                o.S3.AccessKeyId = "ak";
+                o.S3.SecretAccessKey = "sk";
+                o.S3.MasterEncryptionKeyBase64 = masterKey;
+                o.S3.HibernateToS3Pools = ["free"];
+            });
+        var client = harness.Client;
+
+        var smallNode = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "hk-free-01",
+            BaseUrl = "http://free-1.internal:5237",
+            ApiToken = "tok-1",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free" },
+            CapacityCpu = "4",
+            CapacityMemory = "8Gi",
+            MaxSandboxes = 10
+        });
+        var smallNodeId = smallNode.GetProperty("id").GetGuid();
+
+        var largeNode = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "hk-free-02",
+            BaseUrl = "http://free-2.internal:5237",
+            ApiToken = "tok-2",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free,paid" },
+            CapacityCpu = "48",
+            CapacityMemory = "64Gi",
+            MaxSandboxes = 50
+        });
+        var largeNodeId = largeNode.GetProperty("id").GetGuid();
+
+        var tenant = await PostAndReadJsonAsync(client, "/api/v1/tenants", AdminKey, new CreateTenantRequest
+        {
+            Slug = "cloud-upgrade",
+            Name = "Cloud Upgrade",
+            MaxConcurrentSandboxes = 10,
+            MaxTotalCpu = "64",
+            MaxTotalMemory = "128Gi",
+            MaxSandboxCpu = "16",
+            MaxSandboxMemory = "32Gi",
+            AllowNeverExpires = true
+        });
+        var tenantId = tenant.GetProperty("id").GetGuid();
+        var devKey = (await PostAndReadJsonAsync(client, $"/api/v1/tenants/{tenantId}/api-keys", AdminKey, new CreateApiKeyRequest
+        {
+            Name = "cloud-svc",
+            Role = "Developer"
+        })).GetProperty("apiKey").GetString()!;
+
+        // 1. Create a Free-tier instance (2C / 4Gi) on smallNode
+        var inst = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-upgrade-me",
+            Slug = "upgrade-me",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "2000m",
+            Memory = "4096Mi",
+            PidsLimit = 512,
+            RestartPolicy = "no",
+            Pool = "free",
+            ManagedVolumeSizeGb = 20,
+            ManagedVolumeMountPath = "/home/octo",
+            ManagedVolumeName = "osb-sto-upgrade",
+            NeverExpires = true,
+            NetworkPolicyAction = "Egress",
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" },
+            PreferredNodeId = smallNodeId,
+            Env = new Dictionary<string, string> { ["OCTOPUS_MACHINE_ID"] = "cm_up" }
+        });
+        var instId = inst.GetProperty("id").GetGuid();
+        Assert.Equal(smallNodeId, inst.GetProperty("nodeId").GetGuid());
+
+        // 2. Upgrade to Max (16C / 32Gi / paid pool) with AllowMigrate = true
+        using var upgradeResp = await SendJsonAsync(client, HttpMethod.Patch, $"/api/v1/instances/{instId}/resources", devKey, new UpdateInstanceResourcesRequest
+        {
+            Cpu = "16000m",
+            Memory = "32768Mi",
+            Pool = "paid",
+            RestartPolicy = "unless-stopped",
+            AllowMigrate = true,
+            ColdStartEnvOverrides = new Dictionary<string, string>
+            {
+                ["OCTOPUS_ENROLL_TOKEN"] = "fresh-enroll-token"
+            }
+        });
+        var upgradeText = await upgradeResp.Content.ReadAsStringAsync();
+        Assert.True(upgradeResp.IsSuccessStatusCode, $"Expected 200 OK but got {(int)upgradeResp.StatusCode}: {upgradeText}");
+        var upgraded = JsonDocument.Parse(upgradeText).RootElement;
+
+        // Instance moved to largeNode with new spec, pool, and volume synced via S3
+        Assert.Equal(largeNodeId, upgraded.GetProperty("nodeId").GetGuid());
+        Assert.Equal("hk-free-02", upgraded.GetProperty("nodeName").GetString());
+        Assert.Equal("16000m", upgraded.GetProperty("cpu").GetString());
+        Assert.Equal("32Gi", upgraded.GetProperty("memory").GetString());
+        Assert.Equal("paid", upgraded.GetProperty("pool").GetString());
+        Assert.Equal("Running", upgraded.GetProperty("state").GetString());
+        Assert.Equal("Attached", upgraded.GetProperty("volume").GetProperty("state").GetString());
+        Assert.Equal("paid", upgraded.GetProperty("volume").GetProperty("pool").GetString());
+        Assert.Single(fakeGateway.PushS3Calls);
+        Assert.Single(fakeGateway.PullS3Calls);
+
+        // Recreated sandbox on largeNode received the new CPU/Mem, restart policy, and enroll token
+        var migratedCreate = fakeGateway.CreatedRequests.Last();
+        Assert.Equal("http://free-2.internal:5237", migratedCreate.BaseUrl);
+        Assert.Equal("16000m", migratedCreate.Request.ResourceLimits!.Cpu);
+        Assert.Equal("32Gi", migratedCreate.Request.ResourceLimits!.Memory);
+        Assert.Equal("unless-stopped", migratedCreate.Request.RestartPolicy);
+        Assert.Equal("fresh-enroll-token", migratedCreate.Request.Env!["OCTOPUS_ENROLL_TOKEN"]);
+
+        // Node ledgers were properly released on smallNode and charged on largeNode
+        var nodesAfter = await GetJsonAsync(client, "/api/v1/nodes", AdminKey);
+        var smallAfter = nodesAfter.EnumerateArray().Single(n => n.GetProperty("id").GetGuid() == smallNodeId);
+        var largeAfter = nodesAfter.EnumerateArray().Single(n => n.GetProperty("id").GetGuid() == largeNodeId);
+        Assert.Equal(0, smallAfter.GetProperty("activeSandboxes").GetInt32());
+        Assert.Equal("0m", smallAfter.GetProperty("allocatedCpu").GetString());
+        Assert.Equal(1, largeAfter.GetProperty("activeSandboxes").GetInt32());
+        Assert.Equal("16000m", largeAfter.GetProperty("allocatedCpu").GetString());
+        Assert.Equal("32Gi", largeAfter.GetProperty("allocatedMemory").GetString());
+    }
+
+    [Fact]
+    public async Task UpdateResources_OnStoppedInstance_PushesS3AndColdWakesOnTargetPoolNode()
+    {
+        var fakeGateway = new FakeNodeGateway();
+        using var proxyHandler = new StubProxyMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var masterKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+        await using var harness = await TestControlPlaneHarness.CreateAsync(
+            fakeGateway,
+            proxyHandler,
+            configureOptions: o =>
+            {
+                o.S3.Enabled = true;
+                o.S3.Endpoint = "http://s3.internal:9000";
+                o.S3.Bucket = "octopus-cloud";
+                o.S3.Region = "ap-east-1";
+                o.S3.AccessKeyId = "ak";
+                o.S3.SecretAccessKey = "sk";
+                o.S3.MasterEncryptionKeyBase64 = masterKey;
+                o.S3.HibernateToS3Pools = ["free"];
+            });
+        var client = harness.Client;
+
+        var smallNode = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "hk-free-01",
+            BaseUrl = "http://free-1.internal:5237",
+            ApiToken = "tok-1",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free" },
+            CapacityCpu = "4",
+            CapacityMemory = "8Gi",
+            MaxSandboxes = 10
+        });
+        var smallNodeId = smallNode.GetProperty("id").GetGuid();
+
+        var largeNode = await PostAndReadJsonAsync(client, "/api/v1/nodes", AdminKey, new RegisterNodeRequest
+        {
+            Name = "hk-free-02",
+            BaseUrl = "http://free-2.internal:5237",
+            ApiToken = "tok-2",
+            Region = "hk",
+            Labels = new Dictionary<string, string> { ["pool"] = "free,paid" },
+            CapacityCpu = "48",
+            CapacityMemory = "64Gi",
+            MaxSandboxes = 50
+        });
+        var largeNodeId = largeNode.GetProperty("id").GetGuid();
+
+        var tenant = await PostAndReadJsonAsync(client, "/api/v1/tenants", AdminKey, new CreateTenantRequest
+        {
+            Slug = "cloud-stopped-up",
+            Name = "Cloud Stopped Upgrade",
+            MaxConcurrentSandboxes = 10,
+            MaxTotalCpu = "64",
+            MaxTotalMemory = "128Gi",
+            MaxSandboxCpu = "16",
+            MaxSandboxMemory = "32Gi",
+            AllowNeverExpires = true
+        });
+        var tenantId = tenant.GetProperty("id").GetGuid();
+        var devKey = (await PostAndReadJsonAsync(client, $"/api/v1/tenants/{tenantId}/api-keys", AdminKey, new CreateApiKeyRequest
+        {
+            Name = "cloud-svc",
+            Role = "Developer"
+        })).GetProperty("apiKey").GetString()!;
+
+        var inst = await PostAndReadJsonAsync(client, "/api/v1/instances", devKey, new CreateInstanceRequest
+        {
+            Name = "octo-hibernated",
+            Slug = "hib-up",
+            Image = "octopus-cloud-host:latest",
+            Cpu = "2000m",
+            Memory = "4096Mi",
+            Pool = "free",
+            ManagedVolumeSizeGb = 20,
+            ManagedVolumeMountPath = "/home/octo",
+            ManagedVolumeName = "osb-sto-hib",
+            NeverExpires = true,
+            NodeSelector = new Dictionary<string, string> { ["pool"] = "free" },
+            PreferredNodeId = smallNodeId
+        });
+        var instId = inst.GetProperty("id").GetGuid();
+
+        // Stop (hibernates to S3)
+        await PostAndReadJsonAsync(client, $"/api/v1/instances/{instId}/stop", devKey, new { });
+
+        // Upgrade while stopped -> updates spec/pool and clears old container on smallNode
+        using var upgradeResp = await SendJsonAsync(client, HttpMethod.Patch, $"/api/v1/instances/{instId}/resources", devKey, new UpdateInstanceResourcesRequest
+        {
+            Cpu = "8000m",
+            Memory = "16384Mi",
+            Pool = "paid",
+            RestartPolicy = "unless-stopped",
+            AllowMigrate = true
+        });
+        Assert.Equal(HttpStatusCode.OK, upgradeResp.StatusCode);
+
+        // Next wake cold-wakes cleanly onto largeNode with 8C / 16Gi
+        var woke = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instId}/start", devKey, new StartInstanceRequest
+        {
+            ColdStartEnvOverrides = new Dictionary<string, string> { ["OCTOPUS_ENROLL_TOKEN"] = "wake-token" }
+        });
+        Assert.Equal(largeNodeId, woke.GetProperty("nodeId").GetGuid());
+        Assert.Equal("8000m", woke.GetProperty("cpu").GetString());
+        Assert.Equal("16Gi", woke.GetProperty("memory").GetString());
+        Assert.Equal("paid", woke.GetProperty("pool").GetString());
+        Assert.Equal("Running", woke.GetProperty("state").GetString());
+    }
+
     private static async Task<JsonElement> PostAndReadJsonAsync(HttpClient client, string path, string apiKey, object body)
     {
         using var resp = await SendJsonAsync(client, HttpMethod.Post, path, apiKey, body);

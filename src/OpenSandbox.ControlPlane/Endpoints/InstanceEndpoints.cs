@@ -107,7 +107,9 @@ public static class InstanceEndpoints
         v1.MapPatch("/instances/{id:guid}/resources", async (Guid id, HttpContext ctx, UpdateInstanceResourcesRequest req, InstanceOrchestrationService orchestration, PreviewRoutingService preview, CancellationToken ct) =>
         {
             var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
-            var instance = await orchestration.UpdateInstanceResourcesAsync(caller, id, req, ct);
+            // A cross-node migration pushes/pulls volumes via S3 and must not be torn in half if the caller stops waiting.
+            var effectiveCt = req.AllowMigrate ? CancellationToken.None : ct;
+            var instance = await orchestration.UpdateInstanceResourcesAsync(caller, id, req, effectiveCt);
             return Results.Ok(ToInstanceView(instance, ctx, preview));
         });
 

@@ -91,7 +91,7 @@ cmd_apply() {
         sleep 0.3
     fi
     nohup /usr/local/bin/osb-resi-redir.py "$port" "$P_HOST" "$P_PORT" "$P_USER" "$P_PASS" "$STATE_DIR/${name}.bytes" \
-        > "$STATE_DIR/${name}.log" 2>&1 &
+        </dev/null > "$STATE_DIR/${name}.log" 2>&1 &
     echo $! > "$pidfile"
     sleep 0.5
     kill -0 "$(cat "$pidfile")" 2>/dev/null || die "redirector failed to start: $(tail -1 "$STATE_DIR/${name}.log" 2>/dev/null)"
@@ -99,6 +99,9 @@ cmd_apply() {
     ensure_table
     # drop any previous redirect rule for this container ip (the named counter is kept
     # across re-applies so cumulative metering survives)
+    if [ -f "$STATE_DIR/${name}.ip" ]; then
+        remove_rules "$(cat "$STATE_DIR/${name}.ip")" 2>/dev/null || true
+    fi
     remove_rules "$ip" 2>/dev/null || true
 
     # named counter for metering

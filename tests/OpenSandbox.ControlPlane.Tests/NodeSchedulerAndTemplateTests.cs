@@ -109,6 +109,62 @@ public sealed class NodeSchedulerAndTemplateTests
     }
 
     [Fact]
+    public void SelectNode_SupportsMultiValuePoolLabels_AndSingleInstancePhysicalFit()
+    {
+        var scheduler = new NodeScheduler();
+        var nodes = new[]
+        {
+            new SandboxNode
+            {
+                Name = "hk-free-01",
+                Status = NodeStatus.Active,
+                HealthStatus = NodeHealthStatus.Healthy,
+                Region = "hk",
+                LabelsJson = "{\"pool\":\"free\"}",
+                CapacityCpuMillis = 4000,
+                CapacityMemoryMiB = 8192,
+                MaxSandboxes = 30
+            },
+            new SandboxNode
+            {
+                Name = "hk-free-02",
+                Status = NodeStatus.Active,
+                HealthStatus = NodeHealthStatus.Healthy,
+                Region = "hk",
+                LabelsJson = "{\"pool\":\"free,paid\",\"tier\":\"compute-xl\"}",
+                CapacityCpuMillis = 48000,
+                CapacityMemoryMiB = 65536,
+                MaxSandboxes = 98
+            }
+        };
+
+        // Multi-value pool label matches paid requests
+        var paidNode = scheduler.SelectNode(nodes, new SchedulingRequest(
+            RequestedCpuMillis: 16000,
+            RequestedMemoryMiB: 32768,
+            NodeSelector: new Dictionary<string, string> { ["pool"] = "paid" },
+            EnforceSingleInstanceFitsNode: true));
+        Assert.Equal("hk-free-02", paidNode.Name);
+
+        // Even for free pool, single-instance physical fit skips the 4C node for a 16C request
+        var largeFree = scheduler.SelectNode(nodes, new SchedulingRequest(
+            RequestedCpuMillis: 16000,
+            RequestedMemoryMiB: 32768,
+            NodeSelector: new Dictionary<string, string> { ["pool"] = "free" },
+            EnforceSingleInstanceFitsNode: true));
+        Assert.Equal("hk-free-02", largeFree.Name);
+
+        // Exceeding every node's physical capacity fails when EnforceSingleInstanceFitsNode is set
+        var exTooBig = Assert.Throws<SandboxConflictException>(() =>
+            scheduler.SelectNode(nodes, new SchedulingRequest(
+                RequestedCpuMillis: 64000,
+                RequestedMemoryMiB: 32768,
+                NodeSelector: new Dictionary<string, string> { ["pool"] = "paid" },
+                EnforceSingleInstanceFitsNode: true)));
+        Assert.Equal("SchedulingFailed", exTooBig.Code);
+    }
+
+    [Fact]
     public void TemplateRenderer_SubstitutesVariables_ValidatesConstraints_AndExtractsSecrets()
     {
         var specs = new List<TemplateParameterSpec>
@@ -141,5 +197,69 @@ public sealed class NodeSchedulerAndTemplateTests
         // Disallowed enum value fails validation
         Assert.Throws<SandboxValidationException>(() => TemplateRenderer.Render(
             specs, null, null, new Dictionary<string, string> { ["ENV_MODE"] = "invalid", ["DB_PASSWORD"] = "x" }, null, new Dictionary<string, string>()));
+    }
+
+    [Fact]
+    public void NodeScheduler_EnforcesLiveTelemetryFloors_AndControlPlaneResolvesPerPoolPolicies()
+    {
+        var scheduler = new NodeScheduler();
+        var lowMemNode = new SandboxNode
+        {
+            Name = "hk-low-mem",
+            BaseUrl = "http://n1:5237",
+            Region = "hk",
+            Status = NodeStatus.Active,
+            HealthStatus = NodeHealthStatus.Healthy,
+            CapacityCpuMillis = 48000,
+            CapacityMemoryMiB = 65536,
+            MaxSandboxes = 200,
+            LabelsJson = """{"pool":"free,paid"}"""
+        };
+        var healthyNode = new SandboxNode
+        {
+            Name = "hk-healthy",
+            BaseUrl = "http://n2:5237",
+            Region = "hk",
+            Status = NodeStatus.Active,
+            HealthStatus = NodeHealthStatus.Healthy,
+            CapacityCpuMillis = 40000,
+            CapacityMemoryMiB = 65536,
+            MaxSandboxes = 200,
+            AllocatedCpuMillis = 8000,
+            AllocatedMemoryMiB = 16384,
+            ActiveSandboxes = 4,
+            LabelsJson = """{"pool":"free,paid"}"""
+        };
+
+        var now = DateTimeOffset.UtcNow;
+        var telemetry = new Dictionary<Guid, NodeTelemetrySnapshot>
+        {
+            [lowMemNode.Id] = new(65536, 512, 32768, 16384, 2.0, 500, now),
+            [healthyNode.Id] = new(65536, 48000, 32768, 32768, 0.5, 800, now)
+        };
+
+        var selected = scheduler.SelectNode([lowMemNode, healthyNode], new SchedulingRequest(
+            RequestedCpuMillis: 2000,
+            RequestedMemoryMiB: 4096,
+            LiveTelemetry: telemetry,
+            MinAvailableMemoryMiB: 2048,
+            MinAvailableDiskGiB: 20));
+        Assert.Equal("hk-healthy", selected.Name);
+
+        var opts = new OpenSandbox.ControlPlane.Options.ControlPlaneOptions
+        {
+            CpuOvercommitRatio = 8.0,
+            MemoryOvercommitRatio = 8.0,
+            SchedulingStrategy = "LeastAllocated",
+            PoolPolicies = new Dictionary<string, OpenSandbox.ControlPlane.Options.PoolSchedulingPolicy>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["free"] = new() { CpuOvercommitRatio = 16.0, MemoryOvercommitRatio = 16.0, Strategy = "BinPacking" },
+                ["paid"] = new() { CpuOvercommitRatio = 2.0, MemoryOvercommitRatio = 2.0, Strategy = "LeastAllocated" }
+            }
+        };
+
+        Assert.Equal((16.0, 16.0, "BinPacking"), opts.ResolveSchedulingPolicy("free"));
+        Assert.Equal((2.0, 2.0, "LeastAllocated"), opts.ResolveSchedulingPolicy("PAID"));
+        Assert.Equal((8.0, 8.0, "LeastAllocated"), opts.ResolveSchedulingPolicy("unknown"));
     }
 }

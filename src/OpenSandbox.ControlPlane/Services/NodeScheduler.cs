@@ -12,11 +12,58 @@ public sealed record SchedulingRequest(
     Guid? PreferredNodeId = null,
     string Strategy = "LeastAllocated",
     double CpuOvercommitRatio = 8.0,
-    double MemoryOvercommitRatio = 8.0);
+    double MemoryOvercommitRatio = 8.0,
+    bool EnforceSingleInstanceFitsNode = false,
+    IReadOnlyDictionary<Guid, NodeTelemetrySnapshot>? LiveTelemetry = null,
+    long MinAvailableMemoryMiB = 0,
+    long MinAvailableDiskGiB = 0);
 
 public sealed class NodeScheduler
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>
+    /// Verifies that a single sandbox does not exceed the node's own physical CPU/memory capacity.
+    /// Overcommit ratios allow packing multiple containers, but Docker rejects a single container
+    /// requesting more CPUs or RAM than the host itself has.
+    /// </summary>
+    public static bool FitsSingleInstance(SandboxNode node, int requestedCpuMillis, long requestedMemoryMiB)
+    {
+        if (node.CapacityCpuMillis > 0 && requestedCpuMillis > node.CapacityCpuMillis)
+        {
+            return false;
+        }
+
+        if (node.CapacityMemoryMiB > 0 && requestedMemoryMiB > node.CapacityMemoryMiB)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    public static bool HasLiveHeadroom(
+        NodeTelemetrySnapshot? telemetry,
+        long minAvailableMemoryMiB,
+        long minAvailableDiskGiB)
+    {
+        if (telemetry == null)
+        {
+            return true;
+        }
+
+        if (minAvailableMemoryMiB > 0 && telemetry.TotalMemoryMiB > 0 && telemetry.AvailableMemoryMiB < minAvailableMemoryMiB)
+        {
+            return false;
+        }
+
+        if (minAvailableDiskGiB > 0 && telemetry.DiskAvailableGiB > 0 && telemetry.DiskAvailableGiB < minAvailableDiskGiB)
+        {
+            return false;
+        }
+
+        return true;
+    }
 
     public static bool HasCapacity(
         SandboxNode node,
@@ -90,6 +137,13 @@ public sealed class NodeScheduler
                 continue;
             }
 
+            if (request.EnforceSingleInstanceFitsNode
+                && !FitsSingleInstance(node, request.RequestedCpuMillis, request.RequestedMemoryMiB))
+            {
+                filteredOutByCapacity++;
+                continue;
+            }
+
             if (!HasCapacity(
                     node,
                     request.RequestedCpuMillis,
@@ -97,6 +151,14 @@ public sealed class NodeScheduler
                     checkSandboxSlot: true,
                     request.CpuOvercommitRatio,
                     request.MemoryOvercommitRatio))
+            {
+                filteredOutByCapacity++;
+                continue;
+            }
+
+            if (request.LiveTelemetry != null
+                && request.LiveTelemetry.TryGetValue(node.Id, out var liveSnap)
+                && !HasLiveHeadroom(liveSnap, request.MinAvailableMemoryMiB, request.MinAvailableDiskGiB))
             {
                 filteredOutByCapacity++;
                 continue;
@@ -152,10 +214,20 @@ public sealed class NodeScheduler
         var utilization = Math.Max(0d, (cpuRatio + memRatio + slotRatio) / 3d);
         score += binPacking ? utilization * 100d : (1d - utilization) * 100d;
 
+        // When live host telemetry is present, reward nodes with higher actual physical memory headroom
+        // so high-overcommit clusters balance real RSS pressure instead of only static quota sums.
+        if (request.LiveTelemetry != null
+            && request.LiveTelemetry.TryGetValue(node.Id, out var snap)
+            && snap.TotalMemoryMiB > 0)
+        {
+            var realFreeRatio = Math.Clamp((double)snap.AvailableMemoryMiB / snap.TotalMemoryMiB, 0d, 1d);
+            score += binPacking ? realFreeRatio * 15d : realFreeRatio * 40d;
+        }
+
         return score;
     }
 
-    private static bool MatchesSelector(SandboxNode node, IReadOnlyDictionary<string, string>? selector)
+    public static bool MatchesSelector(SandboxNode node, IReadOnlyDictionary<string, string>? selector)
     {
         if (selector == null || selector.Count == 0)
         {
@@ -186,13 +258,36 @@ public sealed class NodeScheduler
             }
 
             if (!labels.TryGetValue(key, out var actualValue)
-                || !string.Equals(actualValue, expectedValue, StringComparison.OrdinalIgnoreCase))
+                || !MatchesLabelValue(actualValue, expectedValue))
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    private static bool MatchesLabelValue(string actualValue, string expectedValue)
+    {
+        if (string.Equals(actualValue, expectedValue, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (actualValue.IndexOf(',') < 0)
+        {
+            return false;
+        }
+
+        foreach (var segment in actualValue.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(segment, expectedValue, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static Dictionary<string, string> ParseLabels(string? labelsJson)

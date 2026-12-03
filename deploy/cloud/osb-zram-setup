@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# =============================================================================
+# osb-zram-setup — configures a compressed RAM swap device (zram) for dense
+# free-tier sandbox packing without touching SSDs.
+# =============================================================================
+set -euo pipefail
+
+ZRAM_PERCENT="${ZRAM_PERCENT:-50}"
+ZRAM_ALGO="${ZRAM_ALGO:-zstd}"
+ZRAM_DEV="/dev/zram0"
+
+if swapon --show=NAME --noheadings 2>/dev/null | grep -qxF "${ZRAM_DEV}"; then
+  echo "[osb-zram] ${ZRAM_DEV} is already active"
+  exit 0
+fi
+
+modprobe zram num_devices=1
+
+MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+ZRAM_BYTES="$(( MEM_KB * 1024 * ZRAM_PERCENT / 100 ))"
+
+# Reset device if previously configured
+echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+
+# Prefer zstd, fall back to lz4 if kernel build lacks zstd
+if grep -qw "${ZRAM_ALGO}" /sys/block/zram0/comp_algorithm 2>/dev/null; then
+  echo "${ZRAM_ALGO}" > /sys/block/zram0/comp_algorithm
+elif grep -qw lz4 /sys/block/zram0/comp_algorithm 2>/dev/null; then
+  echo lz4 > /sys/block/zram0/comp_algorithm
+fi
+
+echo "${ZRAM_BYTES}" > /sys/block/zram0/disksize
+mkswap -L osb-zram "${ZRAM_DEV}" >/dev/null
+swapon -p 100 "${ZRAM_DEV}"
+
+echo "[osb-zram] enabled ${ZRAM_DEV} size=$(( ZRAM_BYTES / 1024 / 1024 ))MiB algo=$(cat /sys/block/zram0/comp_algorithm)"

@@ -230,6 +230,10 @@ public sealed class UpdateInstanceResourcesRequest
     public string? Cpu { get; set; }
     public string? Memory { get; set; }
     public long? PidsLimit { get; set; }
+    public string? Pool { get; set; }
+    public string? RestartPolicy { get; set; }
+    public bool AllowMigrate { get; set; }
+    public Dictionary<string, string>? ColdStartEnvOverrides { get; set; }
 }
 
 public sealed class ThrottleInstanceRequest

@@ -7,6 +7,7 @@ tunnel through the upstream residential proxy, and pipes bytes both ways.
 
 Usage: osb-resi-redir.py <listen-port> <proxy-host> <proxy-port> <user> <pass> [bytes-file]
 """
+import ipaddress
 import os
 import socket
 import struct
@@ -15,6 +16,41 @@ import threading
 
 SO_ORIGINAL_DST = 80
 SOL_IP = 0
+BLOCKED_IPS_FILE = "/etc/opensandbox/egress/blocked-ips.conf"
+
+
+def load_blocked_networks():
+    nets = []
+    if os.path.isfile(BLOCKED_IPS_FILE):
+        try:
+            with open(BLOCKED_IPS_FILE, "r") as f:
+                for raw in f:
+                    line = raw.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    try:
+                        nets.append(ipaddress.ip_network(line, strict=False))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+    return nets
+
+
+BLOCKED_NETWORKS = load_blocked_networks()
+
+
+def is_blocked_dst(ip_str):
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+        return True
+    for net in BLOCKED_NETWORKS:
+        if addr in net:
+            return True
+    return False
 
 
 def log(msg):
@@ -120,6 +156,9 @@ def handle(client, cfg):
     upstream = None
     try:
         dst_ip, dst_port = original_dst(client)
+        if is_blocked_dst(dst_ip):
+            log("blocked dst %s:%d" % (dst_ip, dst_port))
+            return
         log("orig dst %s:%d" % (dst_ip, dst_port))
         upstream = socks5_connect(cfg[2], int(cfg[3]), cfg[4], cfg[5], dst_ip, dst_port)
         client.settimeout(None)

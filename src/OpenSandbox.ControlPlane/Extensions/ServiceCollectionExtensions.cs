@@ -106,8 +106,13 @@ public static class ServiceCollectionExtensions
                 });
         }
 
-        services.AddHttpClient(HttpSandboxNodeGateway.HttpClientName);
+        services.AddHttpClient(HttpSandboxNodeGateway.HttpClientName, client =>
+        {
+            // Volume S3 push/pull during hibernate, cold-wake, or resize-migration can transfer multi-GB snapshots over bandwidth-limited nodes.
+            client.Timeout = TimeSpan.FromMinutes(15);
+        });
         services.AddSingleton<SecretProtectionService>();
+        services.AddSingleton<NodeTelemetryRegistry>();
         services.AddSingleton<NodeScheduler>();
         services.AddSingleton<PreviewRoutingService>();
         services.AddScoped<ISandboxNodeGateway, HttpSandboxNodeGateway>();

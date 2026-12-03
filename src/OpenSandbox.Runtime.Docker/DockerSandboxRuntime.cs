@@ -101,11 +101,13 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
 
         var nanoCpus = ConvertCpuToNanoCpus(record.ResourceLimits?.Cpu);
         var memoryBytes = ConvertMemoryToBytes(record.ResourceLimits?.Memory);
-        long? memorySwap = memoryBytes.HasValue && _options.Security.DisableSwap
-            ? memoryBytes.Value
-            : null;
+        var poolTier = ResolvePoolTier(record.Metadata);
+        var qos = ResolveContainerQoS(poolTier, memoryBytes);
+        var memorySwap = qos.MemorySwap;
 
         var binds = await BuildValidatedBindsAsync(record.Volumes, cancellationToken);
+        AppendLxcfsBinds(binds);
+        var hostInfoMaskMounts = BuildHostHardwareMaskMounts();
 
         var labels = new Dictionary<string, string>
         {
@@ -190,9 +192,13 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
                 ["NetworkMode"] = hostNetworkMode,
                 ["PortBindings"] = portBindings.Count > 0 ? portBindings : null,
                 ["NanoCpus"] = nanoCpus,
+                ["CpuShares"] = qos.CpuShares,
                 ["Memory"] = memoryBytes,
+                ["MemoryReservation"] = qos.MemoryReservation,
                 ["MemorySwap"] = memorySwap,
+                ["OomScoreAdj"] = qos.OomScoreAdj,
                 ["Binds"] = binds.Count > 0 ? binds : null,
+                ["Mounts"] = hostInfoMaskMounts.Count > 0 ? hostInfoMaskMounts : null,
                 ["CapDrop"] = capDrop,
                 ["SecurityOpt"] = securityOpts,
                 ["PidsLimit"] = effectivePidsLimit,
@@ -1258,6 +1264,73 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
             $"Unsupported networkPolicy.defaultAction '{action}'. Supported values: Allow, Deny, Internal, Egress.");
     }
 
+    private void AppendLxcfsBinds(List<string> binds)
+    {
+        if (!_options.Security.EnableLxcfs)
+        {
+            return;
+        }
+
+        var root = string.IsNullOrWhiteSpace(_options.Security.LxcfsRootPath)
+            ? "/var/lib/lxcfs"
+            : _options.Security.LxcfsRootPath.Trim().TrimEnd('/');
+
+        // Bind LXCFS virtualized /proc & /sys views so tools inside the container (free, top, lscpu,
+        // /proc/cpuinfo, /proc/meminfo, /proc/uptime, /proc/loadavg) see cgroup limits rather than host hardware.
+        ReadOnlySpan<(string RelativeHostPath, string ContainerTarget)> entries =
+        [
+            ("proc/cpuinfo", "/proc/cpuinfo"),
+            ("proc/diskstats", "/proc/diskstats"),
+            ("proc/loadavg", "/proc/loadavg"),
+            ("proc/meminfo", "/proc/meminfo"),
+            ("proc/stat", "/proc/stat"),
+            ("proc/swaps", "/proc/swaps"),
+            ("proc/uptime", "/proc/uptime"),
+            ("sys/devices/system/cpu/online", "/sys/devices/system/cpu/online")
+        ];
+
+        foreach (var (relativeHostPath, containerTarget) in entries)
+        {
+            binds.Add($"{root}/{relativeHostPath}:{containerTarget}:ro");
+        }
+    }
+
+    private List<Dictionary<string, object>> BuildHostHardwareMaskMounts()
+    {
+        var mounts = new List<Dictionary<string, object>>();
+        if (!_options.Security.MaskHostHardwarePaths)
+        {
+            return mounts;
+        }
+
+        ReadOnlySpan<string> maskedSysfsDirs =
+        [
+            "/sys/devices/virtual/dmi",
+            "/sys/devices/system/node",
+            "/sys/bus/pci",
+            "/sys/class/pci_bus",
+            "/sys/block",
+            "/sys/class/block",
+            "/sys/firmware"
+        ];
+
+        foreach (var target in maskedSysfsDirs)
+        {
+            mounts.Add(new Dictionary<string, object>
+            {
+                ["Type"] = "tmpfs",
+                ["Target"] = target,
+                ["ReadOnly"] = true,
+                ["TmpfsOptions"] = new Dictionary<string, object>
+                {
+                    ["SizeBytes"] = 4096
+                }
+            });
+        }
+
+        return mounts;
+    }
+
     private static Dictionary<string, object>? BuildRestartPolicy(string? policy)
     {
         if (string.IsNullOrWhiteSpace(policy))
@@ -1842,6 +1915,82 @@ public sealed class DockerSandboxRuntime : ISandboxRuntime, IDisposable
         {
             _client.Dispose();
         }
+    }
+
+    private readonly record struct ContainerQoSValues(
+        long? CpuShares,
+        long? MemoryReservation,
+        long? MemorySwap,
+        int? OomScoreAdj);
+
+    private static string? ResolvePoolTier(IReadOnlyDictionary<string, string>? metadata)
+    {
+        if (metadata == null)
+        {
+            return null;
+        }
+
+        if (metadata.TryGetValue("pool", out var pool) && !string.IsNullOrWhiteSpace(pool))
+        {
+            return pool.Trim();
+        }
+
+        foreach (var (key, value) in metadata)
+        {
+            if (string.Equals(key, "pool", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private ContainerQoSValues ResolveContainerQoS(string? poolTier, long? memoryBytes)
+    {
+        var defaultSwap = memoryBytes.HasValue && _options.Security.DisableSwap
+            ? memoryBytes.Value
+            : (long?)null;
+
+        var qos = _options.QoS;
+        if (!qos.Enabled)
+        {
+            return new ContainerQoSValues(null, null, defaultSwap, null);
+        }
+
+        var isFree = string.Equals(poolTier, "free", StringComparison.OrdinalIgnoreCase);
+        var isPaid = string.Equals(poolTier, "paid", StringComparison.OrdinalIgnoreCase);
+
+        long? cpuShares = isFree
+            ? (qos.FreePoolCpuShares > 0 ? qos.FreePoolCpuShares : null)
+            : isPaid
+                ? (qos.PaidPoolCpuShares > 0 ? qos.PaidPoolCpuShares : null)
+                : (qos.DefaultCpuShares > 0 ? qos.DefaultCpuShares : null);
+
+        int? oomScoreAdj = isFree
+            ? Math.Clamp(qos.FreePoolOomScoreAdj, -1000, 1000)
+            : isPaid
+                ? Math.Clamp(qos.PaidPoolOomScoreAdj, -1000, 1000)
+                : Math.Clamp(qos.DefaultOomScoreAdj, -1000, 1000);
+
+        long? memoryReservation = null;
+        if (isFree && memoryBytes.HasValue && qos.FreePoolMemoryReservationRatio is > 0 and < 1)
+        {
+            const long minReservationBytes = 64L * 1024L * 1024L;
+            var computed = (long)(memoryBytes.Value * qos.FreePoolMemoryReservationRatio);
+            if (memoryBytes.Value > minReservationBytes)
+            {
+                memoryReservation = Math.Clamp(computed, minReservationBytes, memoryBytes.Value - (1024L * 1024L));
+            }
+        }
+
+        long? memorySwap = defaultSwap;
+        if (isFree && memoryBytes.HasValue && qos.FreePoolSwapMultiplier > 1.0)
+        {
+            memorySwap = (long)(memoryBytes.Value * qos.FreePoolSwapMultiplier);
+        }
+
+        return new ContainerQoSValues(cpuShares, memoryReservation, memorySwap, oomScoreAdj);
     }
 
     private sealed class TerminalClientMessage

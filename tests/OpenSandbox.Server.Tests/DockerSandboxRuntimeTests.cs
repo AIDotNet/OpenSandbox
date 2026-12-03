@@ -832,6 +832,148 @@ public sealed class DockerSandboxRuntimeTests
         }
     }
 
+    [Fact]
+    public async Task CreateAsync_MasksHostHardwarePaths_AndAppendsLxcfsBinds_WhenEnabled()
+    {
+        string? capturedCreateBody = null;
+        using var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (req.Method == HttpMethod.Post && path.Contains("/containers/create", StringComparison.Ordinal))
+            {
+                capturedCreateBody = await req.Content!.ReadAsStringAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.Created)
+                {
+                    Content = new StringContent("""{"Id":"cid-isolated"}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && path.Contains("/start", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        var options = new DockerRuntimeOptions();
+        options.Security.EnableLxcfs = true;
+        options.Security.LxcfsRootPath = "/var/lib/lxcfs";
+        options.Security.MaskHostHardwarePaths = true;
+
+        using var client = new DockerEngineClient(handler);
+        var runtime = new DockerSandboxRuntime(options, NullLogger<DockerSandboxRuntime>.Instance, client);
+
+        var id = await runtime.CreateAsync(new SandboxRecord
+        {
+            Id = "sb-iso-1",
+            ContainerName = "osb-iso-1",
+            Image = "octopus-cloud-host:latest",
+            NetworkPolicy = new SandboxNetworkPolicy { DefaultAction = "Deny" }
+        }, CancellationToken.None);
+
+        Assert.Equal("cid-isolated", id);
+        Assert.NotNull(capturedCreateBody);
+        using var doc = JsonDocument.Parse(capturedCreateBody!);
+        var hostConfig = doc.RootElement.GetProperty("HostConfig");
+
+        var binds = hostConfig.GetProperty("Binds").EnumerateArray().Select(static x => x.GetString()!).ToList();
+        Assert.Contains("/var/lib/lxcfs/proc/cpuinfo:/proc/cpuinfo:ro", binds);
+        Assert.Contains("/var/lib/lxcfs/proc/meminfo:/proc/meminfo:ro", binds);
+        Assert.Contains("/var/lib/lxcfs/proc/stat:/proc/stat:ro", binds);
+        Assert.Contains("/var/lib/lxcfs/proc/uptime:/proc/uptime:ro", binds);
+        Assert.Contains("/var/lib/lxcfs/proc/loadavg:/proc/loadavg:ro", binds);
+        Assert.Contains("/var/lib/lxcfs/sys/devices/system/cpu/online:/sys/devices/system/cpu/online:ro", binds);
+
+        var mounts = hostConfig.GetProperty("Mounts").EnumerateArray().ToList();
+        var targets = mounts.Select(static m => m.GetProperty("Target").GetString()!).ToList();
+        Assert.Contains("/sys/devices/virtual/dmi", targets);
+        Assert.Contains("/sys/devices/system/node", targets);
+        Assert.Contains("/sys/bus/pci", targets);
+        Assert.Contains("/sys/block", targets);
+        Assert.Contains("/sys/firmware", targets);
+        Assert.All(mounts, static m =>
+        {
+            Assert.Equal("tmpfs", m.GetProperty("Type").GetString());
+            Assert.True(m.GetProperty("ReadOnly").GetBoolean());
+        });
+    }
+
+    [Fact]
+    public async Task CreateAsync_AppliesTieredQoS_OomScoreAdj_AndFreePoolZramSwap()
+    {
+        var capturedBodies = new List<string>();
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (req.Method == HttpMethod.Post && path.StartsWith("/v1.43/containers/create", StringComparison.Ordinal))
+            {
+                capturedBodies.Add(await req.Content!.ReadAsStringAsync(ct));
+                return JsonResponse(HttpStatusCode.Created, new { Id = $"cid-{capturedBodies.Count}" });
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/start", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            throw new InvalidOperationException($"Unexpected request: {req.Method} {path}");
+        });
+
+        var options = new DockerRuntimeOptions
+        {
+            QoS = new DockerQoSOptions
+            {
+                Enabled = true,
+                FreePoolCpuShares = 256,
+                PaidPoolCpuShares = 2048,
+                FreePoolOomScoreAdj = 500,
+                PaidPoolOomScoreAdj = 0,
+                FreePoolMemoryReservationRatio = 0.25,
+                FreePoolSwapMultiplier = 1.5
+            }
+        };
+
+        using var client = new DockerEngineClient(handler);
+        using var runtime = new DockerSandboxRuntime(options, NullLogger<DockerSandboxRuntime>.Instance, client);
+
+        await runtime.CreateAsync(new SandboxRecord
+        {
+            Id = "sb-free",
+            ContainerName = "osb-free",
+            Image = "octopus-cloud-host:latest",
+            ResourceLimits = new SandboxResourceLimits { Cpu = "2000m", Memory = "4Gi" },
+            Metadata = new Dictionary<string, string> { ["pool"] = "free" },
+            NetworkPolicy = new SandboxNetworkPolicy { DefaultAction = "Deny" }
+        }, CancellationToken.None);
+
+        await runtime.CreateAsync(new SandboxRecord
+        {
+            Id = "sb-paid",
+            ContainerName = "osb-paid",
+            Image = "octopus-cloud-host:latest",
+            ResourceLimits = new SandboxResourceLimits { Cpu = "4000m", Memory = "8Gi" },
+            Metadata = new Dictionary<string, string> { ["pool"] = "paid" },
+            NetworkPolicy = new SandboxNetworkPolicy { DefaultAction = "Deny" }
+        }, CancellationToken.None);
+
+        Assert.Equal(2, capturedBodies.Count);
+
+        using var freeDoc = JsonDocument.Parse(capturedBodies[0]);
+        var freeHc = freeDoc.RootElement.GetProperty("HostConfig");
+        Assert.Equal(256, freeHc.GetProperty("CpuShares").GetInt64());
+        Assert.Equal(500, freeHc.GetProperty("OomScoreAdj").GetInt32());
+        Assert.Equal(1024L * 1024L * 1024L, freeHc.GetProperty("MemoryReservation").GetInt64());
+        Assert.Equal(6L * 1024L * 1024L * 1024L, freeHc.GetProperty("MemorySwap").GetInt64());
+
+        using var paidDoc = JsonDocument.Parse(capturedBodies[1]);
+        var paidHc = paidDoc.RootElement.GetProperty("HostConfig");
+        Assert.Equal(2048, paidHc.GetProperty("CpuShares").GetInt64());
+        Assert.Equal(0, paidHc.GetProperty("OomScoreAdj").GetInt32());
+        Assert.Equal(JsonValueKind.Null, paidHc.GetProperty("MemoryReservation").ValueKind);
+        Assert.Equal(8L * 1024L * 1024L * 1024L, paidHc.GetProperty("MemorySwap").GetInt64());
+    }
+
     private sealed class FakeWebSocket(IEnumerable<string> incomingMessages) : WebSocket
     {
         private readonly Queue<string> _queue = new(incomingMessages);

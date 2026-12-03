@@ -102,6 +102,7 @@ fi
 mkdir -p /etc/nftables.d
 install -m 0644 "${SCRIPT_DIR}/nftables-osb-cloud.nft" /etc/nftables.d/opensandbox-cloud.nft
 install -m 0755 "${SCRIPT_DIR}/osb-egress" /usr/local/bin/osb-egress
+install -m 0755 "${SCRIPT_DIR}/osb-resi-redir.py" /usr/local/bin/osb-resi-redir.py
 mkdir -p /etc/opensandbox/egress
 touch /etc/opensandbox/egress-exemptions
 nft -f /etc/nftables.d/opensandbox-cloud.nft
@@ -166,6 +167,7 @@ After=docker.service network-online.target
 
 [Service]
 Type=oneshot
+KillMode=process
 EnvironmentFile=/etc/opensandbox-usage-collector.env
 ExecStart=/usr/local/bin/osb-egress-agent
 EOF

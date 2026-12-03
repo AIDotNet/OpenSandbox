@@ -1,6 +1,8 @@
 using System.Text.Json;
+using Microsoft.Extensions.Options;
 using OpenSandbox.Abstractions.Services;
 using OpenSandbox.Contracts;
+using OpenSandbox.Runtime.Docker.Options;
 using OpenSandbox.Server.Services;
 
 namespace OpenSandbox.Server.Endpoints;
@@ -10,7 +12,11 @@ public static class SandboxEndpoints
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     public static RouteGroupBuilder MapSandboxEndpoints(this RouteGroupBuilder v1)
     {
-        v1.MapGet("/ping", () => Results.Ok(new PingResponse()));
+        v1.MapGet("/ping", (IOptions<DockerRuntimeOptions> runtimeOptions) =>
+            Results.Ok(new PingResponse
+            {
+                Host = HostTelemetryReader.TryRead(runtimeOptions.Value.Volumes.RootPath)
+            }));
 
         v1.MapGet("/sandboxes", async (HttpContext httpContext, OpenSandboxService sandboxService, CancellationToken cancellationToken) =>
         {

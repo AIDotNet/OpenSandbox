@@ -76,7 +76,63 @@ public sealed class DockerRuntimeOptions
 
     public DockerSecurityOptions Security { get; set; } = new();
 
+    public DockerQoSOptions QoS { get; set; } = new();
+
     public ManagedVolumeOptions Volumes { get; set; } = new();
+}
+
+/// <summary>
+/// Tiered cgroup QoS, OOM priority, and zram swap controls applied per sandbox pool (metadata["pool"]).
+/// Protects paid workloads and host daemons when densely packing free-tier sandboxes.
+/// </summary>
+public sealed class DockerQoSOptions
+{
+    /// <summary>
+    /// Enables tiered CpuShares, MemoryReservation, OomScoreAdj, and pool-aware swap limits.
+    /// </summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Relative CPU shares (cgroup v2 cpu.weight) for free-pool sandboxes.
+    /// </summary>
+    public long FreePoolCpuShares { get; set; } = 256;
+
+    /// <summary>
+    /// Relative CPU shares (cgroup v2 cpu.weight) for paid-pool sandboxes.
+    /// </summary>
+    public long PaidPoolCpuShares { get; set; } = 2048;
+
+    /// <summary>
+    /// Relative CPU shares when no pool metadata is attached.
+    /// </summary>
+    public long DefaultCpuShares { get; set; } = 1024;
+
+    /// <summary>
+    /// Kernel OOM score adjustment for free-pool sandboxes (higher values are reclaimed first under pressure).
+    /// </summary>
+    public int FreePoolOomScoreAdj { get; set; } = 500;
+
+    /// <summary>
+    /// Kernel OOM score adjustment for paid-pool sandboxes.
+    /// </summary>
+    public int PaidPoolOomScoreAdj { get; set; } = 0;
+
+    /// <summary>
+    /// Kernel OOM score adjustment when no pool metadata is attached.
+    /// </summary>
+    public int DefaultOomScoreAdj { get; set; } = 200;
+
+    /// <summary>
+    /// Soft memory reservation ratio (0..1) applied to free-pool sandboxes so cold pages are reclaimed into zram first.
+    /// Set &lt;= 0 or &gt;= 1 to disable.
+    /// </summary>
+    public double FreePoolMemoryReservationRatio { get; set; } = 0.25;
+
+    /// <summary>
+    /// Total MemorySwap multiplier for free-pool sandboxes (1.0 = no swap; 1.5 = RAM + 50% compressed zram swap).
+    /// Paid sandboxes always respect Security.DisableSwap (zero swap).
+    /// </summary>
+    public double FreePoolSwapMultiplier { get; set; } = 1.0;
 }
 
 public sealed class ManagedVolumeOptions
@@ -117,6 +173,28 @@ public sealed class ManagedVolumeOptions
     /// HTTP timeout in seconds for S3 snapshot upload/download calls.
     /// </summary>
     public int S3TimeoutSeconds { get; set; } = 300;
+
+    /// <summary>
+    /// Snapshot archive compression codec for S3 push (<c>zstd</c> or <c>gzip</c>).
+    /// Pull always auto-detects both Zstd and GZip regardless of this setting.
+    /// </summary>
+    public string SnapshotCompression { get; set; } = "zstd";
+
+    /// <summary>
+    /// Compression level for Zstd snapshots (1-19; default 3 balances speed and ratio).
+    /// </summary>
+    public int SnapshotCompressionLevel { get; set; } = 3;
+
+    /// <summary>
+    /// Maximum worker threads used for parallel Zstd block compression during S3 push.
+    /// Set to 0 (default) to auto-select based on CPU core count (up to 8).
+    /// </summary>
+    public int SnapshotCompressionParallelism { get; set; }
+
+    /// <summary>
+    /// Maximum concurrent multipart upload requests during S3 push (default 4).
+    /// </summary>
+    public int S3MaxUploadConcurrency { get; set; } = 4;
 }
 
 public sealed class DockerSecurityOptions
@@ -165,4 +243,22 @@ public sealed class DockerSecurityOptions
     /// Optional HTTP/HTTPS egress proxy endpoint injected as HTTP_PROXY/HTTPS_PROXY when egress rules are configured.
     /// </summary>
     public string? EgressProxyEndpoint { get; set; }
+
+    /// <summary>
+    /// Masks host hardware sysfs paths (DMI/BIOS, PCI bus, block devices, NUMA topology, firmware) using empty
+    /// read-only tmpfs mounts so sandboxes cannot inspect physical host hardware details.
+    /// </summary>
+    public bool MaskHostHardwarePaths { get; set; } = true;
+
+    /// <summary>
+    /// When true, bind-mounts LXCFS virtualized /proc and /sys/devices/system/cpu/online files into every sandbox
+    /// so /proc/cpuinfo, /proc/meminfo, /proc/stat, /proc/uptime, /proc/loadavg, /proc/swaps, and /proc/diskstats
+    /// report container cgroup limits instead of host totals.
+    /// </summary>
+    public bool EnableLxcfs { get; set; }
+
+    /// <summary>
+    /// Host mount point of the LXCFS FUSE filesystem (default /var/lib/lxcfs).
+    /// </summary>
+    public string LxcfsRootPath { get; set; } = "/var/lib/lxcfs";
 }

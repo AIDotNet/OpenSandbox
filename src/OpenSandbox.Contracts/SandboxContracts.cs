@@ -2,6 +2,17 @@ namespace OpenSandbox.Contracts;
 
 public sealed class PingResponse
 {
+    public NodeHostTelemetry? Host { get; set; }
+}
+
+public sealed class NodeHostTelemetry
+{
+    public long TotalMemoryMiB { get; set; }
+    public long AvailableMemoryMiB { get; set; }
+    public long TotalSwapMiB { get; set; }
+    public long AvailableSwapMiB { get; set; }
+    public double LoadAverage1m { get; set; }
+    public long DiskAvailableGiB { get; set; }
 }
 
 public sealed class ImageSpec
