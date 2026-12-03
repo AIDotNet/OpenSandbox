@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 DOCKER_API_VERSION = os.environ.get("DOCKER_API_VERSION", "v1.44")
@@ -249,6 +250,10 @@ def sample_container(cid: str, node_id: str, next_seq: int, prev_containers: dic
         "cpu": cpu_sec,
         "resi": resi_total,
     }
+    image_digest = insp.get("Image") or None
+    image_label_version = labels.get("org.opencontainers.image.version") or None
+    base_image_version = labels.get("org.octopus.base-image-version") or None
+
     item = {
         "machineId": machine_id or None,
         "sandboxId": sandbox_id or None,
@@ -261,8 +266,24 @@ def sample_container(cid: str, node_id: str, next_seq: int, prev_containers: dic
         "cpuSecondsDelta": cpu_delta,
         "diskUsedBytes": disk_bytes,
         "residentialBytesDelta": resi_delta,
+        "imageDigest": image_digest,
+        "imageLabelVersion": image_label_version,
+        "baseImageVersion": base_image_version,
     }
     return cid, state_entry, item, volume_name, disk_cache_entry
+
+
+def inspect_latest_image() -> dict:
+    image_ref = os.environ.get("CLOUD_DEFAULT_IMAGE", "octopus-cloud-host:latest").strip() or "octopus-cloud-host:latest"
+    info = docker_get_json(f"/images/{urllib.parse.quote(image_ref, safe='')}/json")
+    if not isinstance(info, dict):
+        return {}
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    return {
+        "latestImageDigest": info.get("Id") or None,
+        "latestImageVersion": labels.get("org.opencontainers.image.version") or None,
+        "latestBaseImageVersion": labels.get("org.octopus.base-image-version") or None,
+    }
 
 
 def main() -> int:
@@ -327,8 +348,16 @@ def main() -> int:
                 if vol_name and disk_entry is not None:
                     new_disk_cache[vol_name] = disk_entry
 
-    if items:
-        payload = json.dumps({"items": items}).encode("utf-8")
+    latest_img = inspect_latest_image()
+    if items or latest_img.get("latestImageDigest"):
+        body = {
+            "nodeId": node_id,
+            "items": items,
+            "latestImageDigest": latest_img.get("latestImageDigest"),
+            "latestImageVersion": latest_img.get("latestImageVersion"),
+            "latestBaseImageVersion": latest_img.get("latestBaseImageVersion"),
+        }
+        payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             f"{server_url.rstrip('/')}/v1/internal/cloud/usage",
             data=payload,
