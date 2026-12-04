@@ -706,6 +706,30 @@ public sealed partial class InstanceOrchestrationService(
                 return await RecreateContainerInPlaceOnSameNodeAsync(caller, instance, tenant, node, token, volume, startRequest.EnvOverrides, cancellationToken);
             }
         }
+        else if (isStart && wasConsumingCompute && startRequest?.EnvOverrides is { Count: > 0 })
+        {
+            // Even when the container is already Running (for example, the host inside was signed out of the relay
+            // while the container kept running), Docker cannot inject new EnvOverrides into an existing container.
+            // Release the current compute allocation and recreate the container in-place while preserving its volume.
+            var tenant = instance.Tenant
+                ?? await dbContext.Tenants.FirstOrDefaultAsync(x => x.Id == instance.TenantId && x.IsEnabled, cancellationToken)
+                ?? throw new SandboxNotFoundException("Tenant not found or disabled.");
+
+            var volume = instance.Volume;
+            if (volume != null && volume.LeaseNodeId.HasValue && volume.LeaseNodeId.Value != node.Id)
+            {
+                throw new SandboxConflictException(
+                    $"Volume '{volume.VolumeName}' is currently leased by another node.",
+                    "VolumeLeaseConflict");
+            }
+
+            node.ActiveSandboxes = Math.Max(0, node.ActiveSandboxes - 1);
+            node.AllocatedCpuMillis = Math.Max(0, node.AllocatedCpuMillis - instance.CpuMillis);
+            node.AllocatedMemoryMiB = Math.Max(0, node.AllocatedMemoryMiB - instance.MemoryMiB);
+            instance.State = SandboxStateNames.Stopped;
+
+            return await RecreateContainerInPlaceOnSameNodeAsync(caller, instance, tenant, node, token, volume, startRequest.EnvOverrides, cancellationToken);
+        }
 
         SandboxInfoResponse? info = action switch
         {

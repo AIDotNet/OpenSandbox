@@ -818,6 +818,27 @@ public sealed class ControlPlaneEndToEndTests
         var node1View = nodes.EnumerateArray().Single(n => n.GetProperty("id").GetGuid() == node1Id);
         Assert.Equal(1, node1View.GetProperty("activeSandboxes").GetInt32());
 
+        // Starting an ALREADY-RUNNING instance with EnvOverrides (for example re-enrolling a signed-out host)
+        // must recreate the container in-place with the new env vars, keep the volume, and not double-count capacity.
+        var beforeEnvStartSandbox = (await GetJsonAsync(client, $"/api/v1/instances/{instanceId}", devKey)).GetProperty("sandboxId").GetString();
+        var envRestarted = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instanceId}/start", devKey, new StartInstanceRequest
+        {
+            EnvOverrides = new Dictionary<string, string> { ["OCTOPUS_ENROLL_TOKEN"] = "re-enrolled-while-running" }
+        });
+        Assert.Equal("Running", envRestarted.GetProperty("state").GetString());
+        Assert.Equal("started_with_env_overrides", envRestarted.GetProperty("statusReason").GetString());
+        Assert.NotEqual(beforeEnvStartSandbox, envRestarted.GetProperty("sandboxId").GetString());
+        Assert.Equal("octo-home-reset", envRestarted.GetProperty("volume").GetProperty("volumeName").GetString());
+        Assert.Empty(fakeGateway.DeletedVolumes);
+        var envRecreate = fakeGateway.CreatedRequests[^1];
+        Assert.Equal("re-enrolled-while-running", envRecreate.Request.Env!["OCTOPUS_ENROLL_TOKEN"]);
+        Assert.Equal("m-r", envRecreate.Request.Env!["OCTOPUS_MACHINE_ID"]);
+        var nodesAfterEnvStart = await GetJsonAsync(client, "/api/v1/nodes", AdminKey);
+        var node1AfterEnvStart = nodesAfterEnvStart.EnumerateArray().Single(n => n.GetProperty("id").GetGuid() == node1Id);
+        Assert.Equal(1, node1AfterEnvStart.GetProperty("activeSandboxes").GetInt32());
+        Assert.Equal("2000m", node1AfterEnvStart.GetProperty("allocatedCpu").GetString());
+        Assert.Equal("4Gi", node1AfterEnvStart.GetProperty("allocatedMemory").GetString());
+
         // Operator restore of an older snapshot generation.
         var restored = await PostAndReadJsonAsync(client, $"/api/v1/instances/{instanceId}/volume/restore", devKey, new RestoreVolumeRequest { Generation = 7 });
         Assert.Equal("volume_restored", restored.GetProperty("statusReason").GetString());
