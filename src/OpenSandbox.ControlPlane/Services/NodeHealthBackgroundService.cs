@@ -105,10 +105,7 @@ public sealed class NodeHealthBackgroundService(
                 if (ok && telemetry != null)
                 {
                     telemetryRegistry?.Update(node.Id, telemetry, now);
-                    node.LastHealthMessage =
-                        $"OK (mem={telemetry.AvailableMemoryMiB / 1024.0:F1}/{telemetry.TotalMemoryMiB / 1024.0:F1}GiB free, " +
-                        $"swap={telemetry.AvailableSwapMiB / 1024.0:F1}/{telemetry.TotalSwapMiB / 1024.0:F1}GiB free, " +
-                        $"disk={telemetry.DiskAvailableGiB}GiB free, load={telemetry.LoadAverage1m:F2})";
+                    node.LastHealthMessage = NodeTelemetryRegistry.FormatHealthMessage(telemetry);
                 }
                 else
                 {

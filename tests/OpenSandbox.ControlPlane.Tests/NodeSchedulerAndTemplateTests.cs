@@ -262,4 +262,51 @@ public sealed class NodeSchedulerAndTemplateTests
         Assert.Equal((2.0, 2.0, "LeastAllocated"), opts.ResolveSchedulingPolicy("PAID"));
         Assert.Equal((8.0, 8.0, "LeastAllocated"), opts.ResolveSchedulingPolicy("unknown"));
     }
+
+    [Fact]
+    public void NodeTelemetryRegistry_StoresExtendedHostMetricsAndFormatsSummary()
+    {
+        var registry = new NodeTelemetryRegistry();
+        var nodeId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        var snap = registry.Update(nodeId, new OpenSandbox.Contracts.NodeHostTelemetry
+        {
+            CpuCores = 16,
+            CpuUsagePercent = 34.6,
+            TotalMemoryMiB = 65536,
+            AvailableMemoryMiB = 49152,
+            TotalSwapMiB = 32768,
+            AvailableSwapMiB = 31744,
+            LoadAverage1m = 1.65,
+            LoadAverage5m = 1.42,
+            LoadAverage15m = 1.18,
+            DiskTotalGiB = 1000,
+            DiskAvailableGiB = 757,
+            UptimeSeconds = 86400
+        }, now);
+
+        Assert.Equal(16, snap.CpuCores);
+        Assert.Equal(34.6, snap.CpuUsagePercent);
+        Assert.Equal(16384L, snap.UsedMemoryMiB);
+        Assert.Equal(1024L, snap.UsedSwapMiB);
+        Assert.Equal(243L, snap.DiskUsedGiB);
+        Assert.Equal(snap, registry.GetFresh(nodeId, now.AddSeconds(10)));
+
+        var formatted = NodeTelemetryRegistry.FormatHealthMessage(new OpenSandbox.Contracts.NodeHostTelemetry
+        {
+            CpuUsagePercent = 34.6,
+            TotalMemoryMiB = 65536,
+            AvailableMemoryMiB = 49152,
+            TotalSwapMiB = 32768,
+            AvailableSwapMiB = 31744,
+            LoadAverage1m = 1.65,
+            DiskTotalGiB = 1000,
+            DiskAvailableGiB = 757
+        });
+        Assert.Contains("cpu=34.6%", formatted);
+        Assert.Contains("mem=48.0/64.0GiB free", formatted);
+        Assert.Contains("disk=757/1000GiB free", formatted);
+        Assert.Contains("load=1.65", formatted);
+    }
 }

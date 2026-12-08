@@ -7,12 +7,18 @@ public sealed class PingResponse
 
 public sealed class NodeHostTelemetry
 {
+    public int CpuCores { get; set; }
+    public double? CpuUsagePercent { get; set; }
     public long TotalMemoryMiB { get; set; }
     public long AvailableMemoryMiB { get; set; }
     public long TotalSwapMiB { get; set; }
     public long AvailableSwapMiB { get; set; }
     public double LoadAverage1m { get; set; }
+    public double? LoadAverage5m { get; set; }
+    public double? LoadAverage15m { get; set; }
+    public long DiskTotalGiB { get; set; }
     public long DiskAvailableGiB { get; set; }
+    public long? UptimeSeconds { get; set; }
 }
 
 public sealed class ImageSpec

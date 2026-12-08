@@ -18,8 +18,9 @@ public static class NodeEndpoints
         v1.MapGet("/nodes", async (HttpContext ctx, ControlPlaneDbContext db, CancellationToken ct) =>
         {
             EnsurePlatformAdmin(ctx);
+            var telemetryRegistry = ctx.RequestServices.GetService<NodeTelemetryRegistry>();
             var nodes = await db.Nodes.OrderBy(static x => x.Name).ToListAsync(ct);
-            return Results.Ok(nodes.Select(ToNodeView));
+            return Results.Ok(nodes.Select(n => ToNodeView(n, telemetryRegistry?.GetFresh(n.Id))));
         });
 
         v1.MapPost("/nodes", async (
@@ -143,25 +144,55 @@ public static class NodeEndpoints
             CancellationToken ct) =>
         {
             EnsurePlatformAdmin(ctx);
+            var telemetryRegistry = ctx.RequestServices.GetService<NodeTelemetryRegistry>();
             var node = await db.Nodes.FirstOrDefaultAsync(x => x.Id == id, ct)
                 ?? throw new SandboxNotFoundException("Sandbox node not found.");
 
+            var now = DateTimeOffset.UtcNow;
+            NodeTelemetrySnapshot? snapshot = null;
             try
             {
                 var token = string.IsNullOrWhiteSpace(node.ApiTokenCipherText) ? string.Empty : secrets.UnprotectNodeToken(node.ApiTokenCipherText);
-                var ok = await gateway.PingAsync(node.BaseUrl, token, ct);
+                var (ok, telemetry) = await gateway.ProbeNodeAsync(node.BaseUrl, token, ct);
                 node.HealthStatus = ok ? NodeHealthStatus.Healthy : NodeHealthStatus.Unhealthy;
-                node.LastHealthMessage = ok ? "OK" : "Ping failed";
+                if (ok && telemetry != null)
+                {
+                    snapshot = telemetryRegistry?.Update(node.Id, telemetry, now) ?? new NodeTelemetrySnapshot(
+                        telemetry.TotalMemoryMiB,
+                        telemetry.AvailableMemoryMiB,
+                        telemetry.TotalSwapMiB,
+                        telemetry.AvailableSwapMiB,
+                        telemetry.LoadAverage1m,
+                        telemetry.DiskAvailableGiB,
+                        now,
+                        telemetry.CpuCores,
+                        telemetry.CpuUsagePercent,
+                        telemetry.LoadAverage5m,
+                        telemetry.LoadAverage15m,
+                        telemetry.DiskTotalGiB,
+                        telemetry.UptimeSeconds);
+                    node.LastHealthMessage = NodeTelemetryRegistry.FormatHealthMessage(telemetry);
+                }
+                else
+                {
+                    if (!ok)
+                    {
+                        telemetryRegistry?.Clear(node.Id);
+                    }
+
+                    node.LastHealthMessage = ok ? "OK" : "Ping failed";
+                }
             }
             catch (Exception ex)
             {
+                telemetryRegistry?.Clear(node.Id);
                 node.HealthStatus = NodeHealthStatus.Unhealthy;
                 node.LastHealthMessage = ex.Message;
             }
 
-            node.LastCheckedAt = DateTimeOffset.UtcNow;
+            node.LastCheckedAt = now;
             await db.SaveChangesAsync(ct);
-            return Results.Ok(ToNodeView(node));
+            return Results.Ok(ToNodeView(node, snapshot));
         });
 
         v1.MapDelete("/nodes/{id:guid}", async (
@@ -200,7 +231,7 @@ public static class NodeEndpoints
         return caller;
     }
 
-    private static object ToNodeView(SandboxNode n) => new
+    private static object ToNodeView(SandboxNode n, NodeTelemetrySnapshot? telemetry = null) => new
     {
         n.Id,
         n.Name,
@@ -219,6 +250,25 @@ public static class NodeEndpoints
         HealthStatus = n.HealthStatus.ToString(),
         n.LastHealthMessage,
         n.LastCheckedAt,
-        n.CreatedAt
+        n.CreatedAt,
+        HostTelemetry = telemetry == null ? null : new
+        {
+            telemetry.CpuCores,
+            telemetry.CpuUsagePercent,
+            telemetry.TotalMemoryMiB,
+            telemetry.UsedMemoryMiB,
+            telemetry.AvailableMemoryMiB,
+            telemetry.TotalSwapMiB,
+            telemetry.UsedSwapMiB,
+            telemetry.AvailableSwapMiB,
+            telemetry.LoadAverage1m,
+            telemetry.LoadAverage5m,
+            telemetry.LoadAverage15m,
+            telemetry.DiskTotalGiB,
+            telemetry.DiskUsedGiB,
+            telemetry.DiskAvailableGiB,
+            telemetry.UptimeSeconds,
+            telemetry.ObservedAt
+        }
     };
 }
