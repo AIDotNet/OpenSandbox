@@ -20,6 +20,54 @@ public static class NodeEndpoints
             EnsurePlatformAdmin(ctx);
             var telemetryRegistry = ctx.RequestServices.GetService<NodeTelemetryRegistry>();
             var nodes = await db.Nodes.OrderBy(static x => x.Name).ToListAsync(ct);
+
+            var liveParam = ctx.Request.Query["live"].ToString();
+            var wantLive = string.Equals(liveParam, "1", StringComparison.Ordinal)
+                || string.Equals(liveParam, "true", StringComparison.OrdinalIgnoreCase);
+
+            if (wantLive && telemetryRegistry != null && nodes.Count > 0)
+            {
+                var gateway = ctx.RequestServices.GetService<ISandboxNodeGateway>();
+                var secrets = ctx.RequestServices.GetService<SecretProtectionService>();
+                if (gateway != null && secrets != null)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    var minRefreshAge = TimeSpan.FromSeconds(2);
+                    var staleNodes = nodes
+                        .Where(n =>
+                        {
+                            var existing = telemetryRegistry.GetFresh(n.Id, now);
+                            return existing == null || now - existing.ObservedAt >= minRefreshAge;
+                        })
+                        .ToList();
+
+                    if (staleNodes.Count > 0)
+                    {
+                        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        probeCts.CancelAfter(TimeSpan.FromSeconds(3));
+                        var probeTasks = staleNodes.Select(async node =>
+                        {
+                            try
+                            {
+                                var token = string.IsNullOrWhiteSpace(node.ApiTokenCipherText)
+                                    ? string.Empty
+                                    : secrets.UnprotectNodeToken(node.ApiTokenCipherText);
+                                var (ok, telemetry) = await gateway.ProbeNodeAsync(node.BaseUrl, token, probeCts.Token);
+                                if (ok && telemetry != null)
+                                {
+                                    telemetryRegistry.Update(node.Id, telemetry, DateTimeOffset.UtcNow);
+                                }
+                            }
+                            catch
+                            {
+                                // Keep last known snapshot on transient live-probe timeout/failure.
+                            }
+                        });
+                        await Task.WhenAll(probeTasks);
+                    }
+                }
+            }
+
             return Results.Ok(nodes.Select(n => ToNodeView(n, telemetryRegistry?.GetFresh(n.Id))));
         });
 
@@ -249,7 +297,9 @@ public static class NodeEndpoints
         Status = n.Status.ToString(),
         HealthStatus = n.HealthStatus.ToString(),
         n.LastHealthMessage,
-        n.LastCheckedAt,
+        LastCheckedAt = telemetry != null && (!n.LastCheckedAt.HasValue || telemetry.ObservedAt > n.LastCheckedAt.Value)
+            ? telemetry.ObservedAt
+            : n.LastCheckedAt,
         n.CreatedAt,
         HostTelemetry = telemetry == null ? null : new
         {

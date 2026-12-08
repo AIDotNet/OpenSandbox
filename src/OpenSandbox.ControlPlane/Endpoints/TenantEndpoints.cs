@@ -25,6 +25,26 @@ public static class TenantEndpoints
             return Results.Ok(tenants.Select(ToTenantView));
         });
 
+        v1.MapGet("/tenants/by-slug/{slug}", async (string slug, HttpContext ctx, ControlPlaneDbContext db, CancellationToken ct) =>
+        {
+            var caller = ApiKeyAuthMiddleware.GetRequiredCaller(ctx);
+            var normalized = slug.Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(normalized))
+            {
+                throw new SandboxValidationException("slug is required.");
+            }
+
+            IQueryable<Tenant> query = db.Tenants.Where(x => x.Slug == normalized);
+            if (caller.Role != PlatformRole.PlatformAdmin)
+            {
+                query = query.Where(x => x.Id == caller.TenantId);
+            }
+
+            var tenant = await query.FirstOrDefaultAsync(ct)
+                ?? throw new SandboxNotFoundException($"Tenant slug '{normalized}' not found.");
+            return Results.Ok(ToTenantView(tenant));
+        });
+
         v1.MapPost("/tenants", async (
             HttpContext ctx,
             CreateTenantRequest req,
